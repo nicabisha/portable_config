@@ -1,0 +1,9 @@
+# Auto-generated shader cache
+cache/
+
+# Per-file playback positions (machine-specific)
+watch_later/
+
+# Runtime state
+script-opts/saved_volume.txt
+last_volume.txt
