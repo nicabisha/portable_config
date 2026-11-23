@@ -6,4 +6,5 @@ watch_later/
 
 # Runtime state
 script-opts/saved_volume.txt
-last_volume.txt
+watch_history.jsonl
+screenshots/

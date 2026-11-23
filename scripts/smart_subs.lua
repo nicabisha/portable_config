@@ -5,6 +5,27 @@ local function normalize(s)
     return s:lower():gsub("[%W_]", "")
 end
 
+-- Map filename language tokens to ISO codes so mpv's track selection
+-- (slang) can rank external subs instead of falling back to file order
+local lang_codes = {
+    { "en", { "en", "eng", "english" } },
+    { "ja", { "ja", "jp", "jpn", "japanese" } },
+    { "zh", { "zh", "zhs", "zht", "chi", "cn", "chinese" } },
+    { "ko", { "ko", "kor", "korean" } },
+}
+
+-- Split the name on non-word characters and look for an exact token match
+local function detect_lang(name)
+    local words = " " .. name:lower():gsub("[%W_]+", " ") .. " "
+    for _, entry in ipairs(lang_codes) do
+        for _, token in ipairs(entry[2]) do
+            if words:find(" " .. token .. " ", 1, true) then
+                return entry[1]
+            end
+        end
+    end
+end
+
 -- Recursive function to find subtitles deep inside a targeted folder
 local function load_subs_from_dir(target_dir)
     -- 1. Grab all files in the current folder
@@ -14,7 +35,12 @@ local function load_subs_from_dir(target_dir)
             local ext = file:match("%.([^%.]+)$")
             if ext == "srt" or ext == "ass" or ext == "vtt" then
                 local sub_path = utils.join_path(target_dir, file)
-                mp.commandv("sub-add", sub_path, "auto")
+                local lang = detect_lang(file)
+                if lang then
+                    mp.commandv("sub-add", sub_path, "auto", file, lang)
+                else
+                    mp.commandv("sub-add", sub_path, "auto", file)
+                end
             end
         end
     end
