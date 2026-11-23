@@ -1,0 +1,163 @@
+# portable_config
+
+A portable, anime-oriented [mpv](https://mpv.io) configuration for Windows. Everything
+lives in one directory tree that you drop next to `mpv.exe` — no external script installs
+required: the UI, hover thumbnails, a smart subtitle loader and a video clipping tool are
+all bundled.
+
+Developed and tested against recent mpv builds (currently `0.42.0-dev`). Requires
+**mpv 0.40.0+** (`--save-watch-history`, added in 0.40.0; native `--autocreate-playlist`
+needs 0.39.0+).
+
+## Features
+
+### Playback
+- Smooth frame pacing: `video-sync=display-resample` with `d3d11-flip=yes`
+- Hardware decoding via `hwdec=auto-safe`, with `deband` always on
+- Large demuxer cache (500 MiB) plus `prefetch-playlist` for gapless episode transitions
+- Native directory playlists: opening any folder builds a playlist from it
+  (`autocreate-playlist=same`), with `directory-filter-types` making sure only media
+  files are picked up — thumbnails, `.txt` files and subfolders are ignored
+
+### Resume & history
+- `save-position-on-quit` resumes every file where you left off
+- Files that were watched to the end are **not** saved, so re-opening them starts
+  from scratch (see the `[dont-save-at-end]` profile in `mpv.conf`)
+- Watch history is logged to a JSONL file and browsable with mpv's built-in
+  `select.lua` (`g-h`)
+
+### Anime / subtitles
+- Prefers Japanese audio and English subtitles (`alang` / `slang`)
+- ASS subs are allowed into the black bars (`sub-ass-force-margins`), plain text subs
+  stay inside the frame (`sub-use-margins=no`)
+- uosc colors OP/ED chapter ranges on the timeline, matching both Japanese
+  (`オープニング` / `エンディング`) and English (`OP` / `ED`) patterns
+- **smart_subs**: if a `Subs/` or `Subtitles/` folder contains a subfolder whose name
+  matches the playing episode, every `.srt` / `.ass` / `.vtt` inside is loaded —
+  recursively — with language hints parsed from filenames (`en`, `ja`, `zh`, `ko`
+  tokens) so `slang` picks the right track instead of falling back to file order
+
+### UI
+- [uosc](https://github.com/tomasklaen/uosc) with a customized control bar
+  (chapters, stream quality, speed slider, shuffle/loop, volume)
+- [thumbfast](https://github.com/po5/thumbfast) hover thumbnails on the seekbar
+- mpv's own OSD bar and window border are off — uosc draws everything
+
+### Files & screenshots
+- Screenshots are saved next to the video, organized per file:
+  `<video folder>/screenshots/<video name>/<video name>-HHMMSS-NNNN.png`
+  Screenshots of streams (URLs, where the video has no folder) fall back to
+  `portable_config/screenshots/`
+- GIFs loop forever; other files loop only on demand (`l`)
+
+### Streams (yt-dlp)
+- Stream quality is capped at 1080p: this setup was tuned on a laptop with a
+  GTX 1650 Ti, which has no AV1 hardware decoding. Higher-quality YouTube streams
+  are frequently AV1/VP9 4K, and software-decoding those stutters — so
+  `ytdl-format` selects the best format at or below 1080p instead
+
+### Volume
+- One global volume is remembered across sessions (`remember_volume.lua`)
+- `volume` and `mute` are excluded from watch-later data, so resuming a file never
+  restores some old per-file volume
+
+## Layout
+
+```
+portable_config/
+├── mpv.conf                  # main configuration
+├── input.conf                # custom key bindings
+├── script-opts/
+│   ├── uosc.conf             # customized uosc UI
+│   └── saved_volume.txt      # runtime state (gitignored)
+├── scripts/
+│   ├── uosc/                 # vendored UI — github.com/tomasklaen/uosc
+│   ├── thumbfast.lua         # vendored thumbnails — github.com/po5/thumbfast
+│   ├── sub-cut.lua           # clip fragments — github.com/kelciour/mpv-scripts (modified)
+│   ├── smart_subs.lua        # custom: recursive subtitle loader
+│   ├── smartrc.lua           # custom: smart right-click behavior
+│   └── remember_volume.lua   # custom: global volume persistence
+└── fonts/                    # fonts used by uosc
+
+cache/                        # created at runtime (gitignored)
+watch_later/                  # created at runtime (gitignored)
+watch_history.jsonl           # created at runtime (gitignored)
+```
+
+## Requirements
+
+- Windows
+- mpv **0.40.0 or newer** (a recent `master` build is ideal)
+- Optional: [yt-dlp](https://github.com/yt-dlp/yt-dlp) on `PATH` for streaming
+- Optional: [ffmpeg](https://ffmpeg.org) on `PATH` for `sub-cut.lua`
+- Everything else (uosc, thumbfast) is vendored in `scripts/` — nothing else to install
+
+## Installation
+
+Clone (or download) this repo as `portable_config` next to your `mpv.exe`:
+
+```
+mpv/
+├── mpv.exe
+├── mpv.com
+└── portable_config/        <- this repo
+```
+
+mpv picks up the folder automatically in a portable layout. `cache/` and
+`watch_later/` are created on first run and are gitignored, so pulling updates
+never touches your playback state.
+
+## Key bindings
+
+Custom bindings — everything else uses mpv defaults:
+
+| Key | Action |
+|-----|--------|
+| right-click | Play/pause — or, if the file has ended, restart from 0 and keep playing |
+| `r` | Restart from 0 and play |
+| `l` | Toggle infinite loop for the current file |
+| `[` / `]` | Previous / next chapter |
+
+### sub-cut.lua
+
+Clip fragments of the playing video with ffmpeg (saved next to the source file):
+
+| Key | Action |
+|-----|--------|
+| `w` / `e` | Set start / end timestamp |
+| `ctrl+z` | Cut audio fragment |
+| `ctrl+x` | Cut video fragment (soft subtitles) |
+| `ctrl+c` | Cut video fragment (hardcoded subtitles) |
+| `ctrl+w` / `ctrl+e` | Replay from the start point / replay the last n seconds |
+| `ctrl+r` | Reset timestamps |
+| `ctrl+shift+s` / `ctrl+shift+h` | Select subtitle source / hardsub the full video |
+
+## Configuration notes
+
+A couple of things in `mpv.conf` that are easy to miss:
+
+```ini
+# Don't save resume state when a file was watched to the end.
+# keep-open/keep-open-pause already pause at the end; this only skips saving.
+# profile-restore=copy is required, otherwise save-position-on-quit=no sticks
+# for the rest of the session once EOF has been reached.
+[dont-save-at-end]
+profile-cond=eof_reached
+profile-restore=copy
+save-position-on-quit=no
+```
+
+`keep-open=yes` + `keep-open-pause=yes` pause the player at the end of a file
+instead of closing the window; right-clicking (or `r`) then restarts playback
+thanks to `smartrc.lua`.
+
+## Credits
+
+- [uosc](https://github.com/tomasklaen/uosc) by tomasklaen — bundled with local
+  modifications to `script-opts/uosc.conf`
+- [thumbfast](https://github.com/po5/thumbfast) by po5
+- [sub-cut.lua](https://github.com/kelciour/mpv-scripts) by kelciour — modified so
+  clips are saved next to the played file instead of mpv's working directory
+- `smart_subs.lua`, `smartrc.lua` and `remember_volume.lua` are custom
+
+Bundled third-party scripts keep their upstream licenses.
