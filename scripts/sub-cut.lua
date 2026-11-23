@@ -15,6 +15,17 @@
 
 local utils = require "mp.utils"
 
+-- Prefer the played file's directory over the process working directory, which
+-- depends on how mpv was launched (shortcut, file association, command line).
+local function get_output_directory()
+    local path = mp.get_property("path")
+    if path and path:sub(1, 4) ~= "http" then
+        local dir = utils.split_path(path)
+        if dir and dir ~= "" then return dir end
+    end
+    return mp.get_property("working-directory")
+end
+
 ------- Script Options -------
 mpv_path = [[mpv]]
 ffmpeg_path = [[ffmpeg]]
@@ -172,7 +183,7 @@ function escape_ffmpeg_path(path)
 end
 
 function cut_audio_fragment()
-    local working_dir = mp.get_property("working-directory")
+    local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
 
@@ -208,7 +219,7 @@ function cut_audio_fragment()
 end
 
 function cut_video_fragment()
-    local working_dir = mp.get_property("working-directory")
+    local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
     local full_filename = mp.get_property("filename")
@@ -302,7 +313,7 @@ function cut_video_fragment()
 end
 
 function cut_video_fragment_with_subtitles()
-    local working_dir = mp.get_property("working-directory")
+    local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
     local full_filename = mp.get_property("filename")
@@ -478,7 +489,7 @@ function extract_all_to_folder(working_dir, video_path, video_filename, embedded
 end
 
 function extract_embedded_subtitles()
-    local working_dir = mp.get_property("working-directory")
+    local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
 
@@ -636,7 +647,7 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
 end
 
 function menu_hardsub_full_video()
-    local working_dir = mp.get_property("working-directory")
+    local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
 
@@ -718,7 +729,7 @@ mp.register_event("playback-restart", on_playback_restart)
 mp.observe_property("pause", "bool", on_pause_change)
 
 function cut_video_fragment_raw()
-    local working_dir = mp.get_property("working-directory")
+    local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
     local full_filename = mp.get_property("filename")
