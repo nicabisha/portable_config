@@ -69,19 +69,22 @@ portable_config/
 ├── input.conf                # custom key bindings
 ├── script-opts/
 │   ├── uosc.conf             # customized uosc UI
-│   └── saved_volume.txt      # runtime state (gitignored)
+│   ├── saved_volume.txt      # runtime state (gitignored)
+│   └── saved_loop.txt        # runtime state (gitignored)
 ├── scripts/
 │   ├── uosc/                 # vendored UI — github.com/tomasklaen/uosc
 │   ├── thumbfast.lua         # vendored thumbnails — github.com/po5/thumbfast
 │   ├── sub-cut.lua           # clip fragments — github.com/kelciour/mpv-scripts (modified)
 │   ├── smart_subs.lua        # custom: recursive subtitle loader
 │   ├── smartrc.lua           # custom: smart right-click behavior
-│   └── remember_volume.lua   # custom: global volume persistence
+│   ├── remember_volume.lua   # custom: global volume persistence
+│   └── remember_loop.lua     # custom: loop-file state persistence
 └── fonts/                    # fonts used by uosc
 
 cache/                        # created at runtime (gitignored)
 watch_later/                  # created at runtime (gitignored)
 watch_history.jsonl           # created at runtime (gitignored)
+screenshots/                  # created at runtime for URL screenshots (gitignored)
 ```
 
 ## Requirements
