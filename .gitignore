@@ -7,5 +7,6 @@ watch_later/
 # Runtime state
 script-opts/saved_volume.txt
 script-opts/saved_loop.txt
+script-opts/saved_playlist_sort.txt
 watch_history.jsonl
 screenshots/
