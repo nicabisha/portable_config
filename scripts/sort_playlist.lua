@@ -1,7 +1,10 @@
 local utils = require 'mp.utils'
 
-local script_dir = mp.command_native({"expand-path", "~~/script-opts"})
-local state_file = utils.join_path(script_dir, "saved_playlist_sort.txt")
+local state_dir = mp.command_native({"expand-path", "~~/state"})
+if not utils.file_info(state_dir) then
+    mp.command_native({ name = "subprocess", args = { "cmd", "/c", "mkdir", state_dir }, capture_stdout = true, capture_stderr = true, playback_only = false })
+end
+local state_file = utils.join_path(state_dir, "saved_playlist_sort.txt")
 
 local MODES = {
     { id = "name-asc",  label = "Name (A-Z)" },
@@ -158,17 +161,19 @@ local function update_uosc_buttons()
     local is_date = (current_mode == "date-asc" or current_mode == "date-desc")
 
     local name_btn = {
-        icon = "sort_by_alpha",
+        icon = (current_mode == "name-asc" and "arrow_upward")
+            or (current_mode == "name-desc" and "arrow_downward")
+            or "sort_by_alpha",
         active = is_name,
-        badge = (current_mode == "name-asc" and "↑") or (current_mode == "name-desc" and "↓") or nil,
         tooltip = is_name and ("Sort: " .. mode_labels[current_mode]) or "Sort by name",
         command = "script-binding sort_playlist/toggle-name",
     }
 
     local date_btn = {
-        icon = "schedule",
+        icon = (current_mode == "date-asc" and "arrow_upward")
+            or (current_mode == "date-desc" and "arrow_downward")
+            or "schedule",
         active = is_date,
-        badge = (current_mode == "date-desc" and "↓") or (current_mode == "date-asc" and "↑") or nil,
         tooltip = is_date and ("Sort: " .. mode_labels[current_mode]) or "Sort by date",
         command = "script-binding sort_playlist/toggle-date",
     }

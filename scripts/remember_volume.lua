@@ -1,6 +1,9 @@
 local utils = require 'mp.utils'
-local script_dir = mp.command_native({"expand-path", "~~/script-opts"})
-local vol_file = utils.join_path(script_dir, "saved_volume.txt")
+local state_dir = mp.command_native({"expand-path", "~~/state"})
+if not utils.file_info(state_dir) then
+    mp.command_native({ name = "subprocess", args = { "cmd", "/c", "mkdir", state_dir }, capture_stdout = true, capture_stderr = true, playback_only = false })
+end
+local vol_file = utils.join_path(state_dir, "saved_volume.txt")
 
 -- Load saved volume on startup
 local f = io.open(vol_file, "r")

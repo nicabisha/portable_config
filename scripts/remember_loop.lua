@@ -1,6 +1,9 @@
 local utils = require 'mp.utils'
-local script_dir = mp.command_native({"expand-path", "~~/script-opts"})
-local loop_file = utils.join_path(script_dir, "saved_loop.txt")
+local state_dir = mp.command_native({"expand-path", "~~/state"})
+if not utils.file_info(state_dir) then
+    mp.command_native({ name = "subprocess", args = { "cmd", "/c", "mkdir", state_dir }, capture_stdout = true, capture_stderr = true, playback_only = false })
+end
+local loop_file = utils.join_path(state_dir, "saved_loop.txt")
 
 -- Load saved loop-file state on startup
 local f = io.open(loop_file, "r")

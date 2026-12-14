@@ -18,6 +18,9 @@ needs 0.39.0+).
 - Native directory playlists: opening any folder builds a playlist from it
   (`autocreate-playlist=same`), with `directory-filter-types` making sure only media
   files are picked up — thumbnails, `.txt` files and subfolders are ignored
+- Playlist sorting (`sort_playlist.lua`): sort playlists by natural filename
+  (`name-asc` / `name-desc`) or modification date (`date-desc` / `date-asc`),
+  persisted across sessions and applied automatically on file load
 
 ### Resume & history
 - `save-position-on-quit` resumes every file where you left off
@@ -39,7 +42,7 @@ needs 0.39.0+).
 
 ### UI
 - [uosc](https://github.com/tomasklaen/uosc) with a customized control bar
-  (chapters, stream quality, speed slider, shuffle/loop, volume)
+  (chapters, stream quality, speed slider, shuffle/loop, playlist sort buttons, volume)
 - [thumbfast](https://github.com/po5/thumbfast) hover thumbnails on the seekbar
 - mpv's own OSD bar and window border are off — uosc draws everything
 
@@ -68,9 +71,7 @@ portable_config/
 ├── mpv.conf                  # main configuration
 ├── input.conf                # custom key bindings
 ├── script-opts/
-│   ├── uosc.conf             # customized uosc UI
-│   ├── saved_volume.txt      # runtime state (gitignored)
-│   └── saved_loop.txt        # runtime state (gitignored)
+│   └── uosc.conf             # customized uosc UI
 ├── scripts/
 │   ├── uosc/                 # vendored UI — github.com/tomasklaen/uosc
 │   ├── thumbfast.lua         # vendored thumbnails — github.com/po5/thumbfast
@@ -78,9 +79,11 @@ portable_config/
 │   ├── smart_subs.lua        # custom: recursive subtitle loader
 │   ├── smartrc.lua           # custom: smart right-click behavior
 │   ├── remember_volume.lua   # custom: global volume persistence
-│   └── remember_loop.lua     # custom: loop-file state persistence
+│   ├── remember_loop.lua     # custom: loop-file state persistence
+│   └── sort_playlist.lua     # custom: playlist sorting by name/date
 └── fonts/                    # fonts used by uosc
 
+state/                        # runtime state: volume, loop, playlist sort (gitignored)
 cache/                        # created at runtime (gitignored)
 watch_later/                  # created at runtime (gitignored)
 watch_history.jsonl           # created at runtime (gitignored)
@@ -120,6 +123,7 @@ Custom bindings — everything else uses mpv defaults:
 | `r` | Restart from 0 and play |
 | `l` | Toggle infinite loop for the current file |
 | `[` / `]` | Previous / next chapter |
+| `Alt+s` | Cycle playlist sort mode (name/date, asc/desc) |
 
 ### sub-cut.lua
 
@@ -161,6 +165,6 @@ thanks to `smartrc.lua`.
 - [thumbfast](https://github.com/po5/thumbfast) by po5
 - [sub-cut.lua](https://github.com/kelciour/mpv-scripts) by kelciour — modified so
   clips are saved next to the played file instead of mpv's working directory
-- `smart_subs.lua`, `smartrc.lua` and `remember_volume.lua` are custom
+- `smart_subs.lua`, `smartrc.lua`, `remember_volume.lua`, `remember_loop.lua` and `sort_playlist.lua` are custom
 
 Bundled third-party scripts keep their upstream licenses.
