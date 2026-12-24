@@ -422,6 +422,11 @@ local menu_active = false
 local menu_cursor = 1
 local menu_options = {}
 local menu_title = "Select Subtitle:"
+-- Sliding-window scrolling: draw_menu only renders this many entries at a
+-- time and scrolls the window when the cursor hits an edge, so long menus
+-- (e.g. 40+ chapters) never run off the bottom of the screen.
+local MENU_WINDOW = 15
+local menu_top = 1
 
 function close_menu()
     menu_active = false
@@ -434,9 +439,29 @@ end
 
 function draw_menu()
     local ass_start = mp.get_property_osd("osd-ass-cc/0")
-    local ass = ass_start .. "{\\q2}{\\b1}" .. menu_title .. "{\\b0}\\N\\N"
-    
-    for i, opt in ipairs(menu_options) do
+    local total = #menu_options
+
+    -- Keep the cursor visible; only move the window when it hits an edge.
+    local first = menu_top
+    if total <= MENU_WINDOW then
+        first = 1
+    else
+        if menu_cursor < first then first = menu_cursor end
+        if menu_cursor > first + MENU_WINDOW - 1 then first = menu_cursor - MENU_WINDOW + 1 end
+        if first > total - MENU_WINDOW + 1 then first = total - MENU_WINDOW + 1 end
+        if first < 1 then first = 1 end
+    end
+    menu_top = first
+    local last = math.min(total, first + MENU_WINDOW - 1)
+
+    local title = menu_title
+    if total > MENU_WINDOW then
+        title = string.format("%s (%d-%d of %d)", menu_title, first, last, total)
+    end
+    local ass = ass_start .. "{\\q2}{\\b1}" .. title .. "{\\b0}\\N\\N"
+
+    for i = first, last do
+        local opt = menu_options[i]
         if i == menu_cursor then
             ass = ass .. "{\\c&H00FFFF&}> " .. opt.label .. "\\N"
         else
@@ -469,6 +494,7 @@ function open_subcut_menu(title, options)
     menu_title = title
     menu_options = options
     menu_cursor = 1
+    menu_top = 1
     menu_active = true
 
     mp.add_forced_key_binding("UP", "menu-up", menu_up)
@@ -595,16 +621,7 @@ function extract_embedded_subtitles()
         })
     end
 
-    menu_title = "Select Subtitle to MEMORIZE:"
-    menu_cursor = 1
-    menu_active = true
-    
-    mp.add_forced_key_binding("UP", "menu-up", menu_up)
-    mp.add_forced_key_binding("DOWN", "menu-down", menu_down)
-    mp.add_forced_key_binding("ENTER", "menu-enter", menu_enter)
-    mp.add_forced_key_binding("ESC", "menu-esc", close_menu)
-    
-    draw_menu()
+    open_subcut_menu("Select Subtitle to MEMORIZE:", menu_options)
 end
 
 ------------------------------
@@ -729,16 +746,7 @@ function menu_hardsub_full_video()
         })
     end
 
-    menu_title = "Select Subtitle to Hardsub (Full Video):"
-    menu_cursor = 1
-    menu_active = true
-    
-    mp.add_forced_key_binding("UP", "menu-up", menu_up)
-    mp.add_forced_key_binding("DOWN", "menu-down", menu_down)
-    mp.add_forced_key_binding("ENTER", "menu-enter", menu_enter)
-    mp.add_forced_key_binding("ESC", "menu-esc", close_menu)
-    
-    draw_menu()
+    open_subcut_menu("Select Subtitle to Hardsub (Full Video):", menu_options)
 end
 
 mp.register_event("seek", on_seek)
@@ -1014,17 +1022,33 @@ function menu_cut_chapter()
         return string.format("%d:%02d", m, s)
     end
 
+    local function chapter_mode_menu(ch)
+        open_subcut_menu("Cut Chapter " .. ch.index .. " with:", {
+            { label = "No subs (re-encode)",       action = function() cut_chapter_fragment(ch, "raw") end },
+            { label = "Softsub (embed subtitle)",  action = function() cut_chapter_fragment(ch, "soft") end },
+            { label = "Hardsub (burn subtitle)",   action = function() cut_chapter_fragment(ch, "hard") end },
+        })
+    end
+
+    -- mpv's "chapter" property is 0-based; our list indices are 1-based.
+    local current_number = mp.get_property_number("chapter")
+    local current_ch = current_number and chapters[current_number + 1] or nil
+
     local options = {}
-    for _, ch in ipairs(chapters) do
+    -- Shortcut at the top: cut whatever chapter you're sitting in, without
+    -- having to find/know its name or number in the list below.
+    if current_ch then
         options[#options + 1] = {
-            label = string.format("%2d. [%s] %s", ch.index, format_chapter_time(ch.start_time), ch.title),
-            action = function()
-                open_subcut_menu("Cut Chapter " .. ch.index .. " with:", {
-                    { label = "No subs (re-encode)",       action = function() cut_chapter_fragment(ch, "raw") end },
-                    { label = "Softsub (embed subtitle)",  action = function() cut_chapter_fragment(ch, "soft") end },
-                    { label = "Hardsub (burn subtitle)",   action = function() cut_chapter_fragment(ch, "hard") end },
-                })
-            end,
+            label = string.format("Current chapter: %d. [%s] %s",
+                current_ch.index, format_chapter_time(current_ch.start_time), current_ch.title),
+            action = function() chapter_mode_menu(current_ch) end,
+        }
+    end
+    for _, ch in ipairs(chapters) do
+        local marker = (current_ch and ch.index == current_ch.index) and " (current)" or ""
+        options[#options + 1] = {
+            label = string.format("%2d. [%s] %s%s", ch.index, format_chapter_time(ch.start_time), ch.title, marker),
+            action = function() chapter_mode_menu(ch) end,
         }
     end
 
