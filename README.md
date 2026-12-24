@@ -123,6 +123,7 @@ Custom bindings — everything else uses mpv defaults:
 | `r` | Restart from 0 and play |
 | `l` | Toggle infinite loop for the current file |
 | `[` / `]` | Previous / next chapter |
+| `Alt+c` | Chapter menu — seek to any chapter, export all (YouTube txt / FFmetadata), or append the current chapter to a txt |
 | `Alt+s` | Cycle playlist sort mode (name/date, asc/desc) |
 
 ### sub-cut.lua
@@ -138,6 +139,22 @@ Clip fragments of the playing video with ffmpeg (saved next to the source file):
 | `ctrl+w` / `ctrl+e` | Replay from the start point / replay the last n seconds |
 | `ctrl+r` | Reset timestamps |
 | `ctrl+shift+s` / `ctrl+shift+h` | Select subtitle source / hardsub the full video |
+
+### chapters.lua
+
+Open with `Alt+c` — a popup menu for the current file's chapters. Requires a
+local file with embedded chapters (streams are refused).
+
+| Menu entry | Action |
+|-----|--------|
+| Chapters list | Every chapter with its timestamp — click to seek; the current chapter is highlighted |
+| All → `<name>_chapters.txt` | Export all chapters as YouTube-style lines (`0:00 Title`) |
+| All → `<name>_chapters.ffmetadata` | Export as FFmetadata; re-inject with `ffmpeg -i in.mkv -i in_chapters.ffmetadata -map_metadata 1 -c copy out.mkv`. Remuxing via convert.lua also carries chapters losslessly |
+| Append current chapter → `_chapters.txt` | Append a `timestamp title` line for the chapter you're sitting in, to build a list incrementally |
+
+Both exports are written next to the source file. Export-all overwrites the
+txt, append-current adds to it — so you can export a full list first and
+append corrections later.
 
 ## Configuration notes
 
