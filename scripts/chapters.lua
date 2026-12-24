@@ -157,11 +157,57 @@ local function unique_output_path(dir, stem, ext)
 end
 
 -- Cut the current chapter out of the file with ffmpeg, sub-cut style but with
--- the timestamps taken from the chapter list.
---   exact=false: stream copy (-c copy) — lossless, instant, boundaries snap
---                to keyframes (chapters are usually keyframe-aligned)
---   exact=true:  re-encode to H.264/AAC — frame-exact boundaries, slower
-local function export_clip_current(chapters, exact)
+-- the timestamps taken from the chapter list. Re-encodes to H.264/AAC with
+-- the ultrafast preset: frame-exact boundaries, still fast. (Stream copy was
+-- tried and removed: unless the chapter mark sits exactly on a keyframe, the
+-- cut produces broken timestamps — video/audio starting seconds apart.)
+--
+-- Guardrails: ffmpeg writes to <name>.mp4.part and a -progress file; a timer
+-- polls it for the OSD percentage and renames the file to its final name only
+-- after ffmpeg reports 'progress=end'. Quitting mpv does NOT kill the export
+-- (it runs detached) — an unfinished/unverified export simply stays .part.
+
+local export_jobs = {}
+local export_timer = mp.add_periodic_timer(0.5, function()
+    for i = #export_jobs, 1, -1 do
+        local job = export_jobs[i]
+        local f = io.open(job.progress_path, 'r')
+        local pct, done = nil, false
+        if f then
+            local content = f:read('*a')
+            f:close()
+            -- out_time_us / out_time_ms are both microseconds in ffmpeg.
+            local t = content:match('out_time_us=(%d+)') or content:match('out_time_ms=(%d+)')
+            if t and job.duration > 0 then
+                pct = math.min(99, math.floor(t / 1000000 / job.duration * 100))
+            end
+            done = content:match('progress=end') ~= nil
+        end
+        if done then
+            os.remove(job.progress_path)
+            os.rename(job.part_path, job.final_path)
+            mp.osd_message('Chapters: ✔ exported ' .. job.label, 3)
+            table.remove(export_jobs, i)
+        elseif pct then
+            job.stall = 0
+            mp.osd_message(string.format('Chapters: exporting %s… %d%%', job.label, pct), 0.6)
+        else
+            -- No progress movement: allow ~30s (startup on slow discs, etc.)
+            -- before declaring the export dead and cleaning up.
+            job.stall = (job.stall or 0) + 1
+            if job.stall > 60 then
+                os.remove(job.progress_path)
+                os.remove(job.part_path)
+                mp.osd_message('Chapters: export failed (' .. job.label .. ')', 3)
+                table.remove(export_jobs, i)
+            end
+        end
+    end
+    if #export_jobs == 0 then export_timer:kill() end
+end)
+export_timer:kill()
+
+local function export_clip_current(chapters)
     local src = mp.get_property('path')
     if not src or is_url(src) then
         mp.osd_message('Chapters: streams are not supported', 2)
@@ -184,47 +230,33 @@ local function export_clip_current(chapters, exact)
         name = 'chapter_' .. string.format('%02d', current + 1)
     end
     local stem = get_stem() .. '_ch' .. string.format('%02d', current + 1) .. '_' .. name
-    local out = unique_output_path(get_output_directory(), stem, exact and 'mp4' or 'mkv')
+    local final_path = unique_output_path(get_output_directory(), stem, 'mp4')
+    local part_path = final_path .. '.part'
+    local progress_path = final_path .. '.progress'
 
-    local args = { 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-n' }
-    if exact then
-        -- Input seeking + re-encode is frame-exact.
-        args[#args + 1] = '-ss'
-        args[#args + 1] = string.format('%.3f', ch.time)
-        args[#args + 1] = '-i'
-        args[#args + 1] = src
-        args[#args + 1] = '-t'
-        args[#args + 1] = string.format('%.3f', duration)
-        local extra = {
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
-            '-c:a', 'aac', '-b:a', '192k',
-            '-movflags', '+faststart',
-        }
-        for _, a in ipairs(extra) do args[#args + 1] = a end
-    else
-        -- Stream copy starts at keyframes, so a plain '-ss <start> -i' would
-        -- keep the whole GOP before the chapter start (bleeding in the end of
-        -- the previous chapter). Two-stage seeking fixes this: input-seek to
-        -- ~10s before the start (fast), then output-seek the rest, which
-        -- drops every packet before the exact point.
-        local lead = math.min(ch.time, 10)
-        args[#args + 1] = '-ss'
-        args[#args + 1] = string.format('%.3f', ch.time - lead)
-        args[#args + 1] = '-i'
-        args[#args + 1] = src
-        args[#args + 1] = '-ss'
-        args[#args + 1] = string.format('%.3f', lead)
-        args[#args + 1] = '-t'
-        args[#args + 1] = string.format('%.3f', duration)
-        args[#args + 1] = '-c'
-        args[#args + 1] = 'copy'
-        args[#args + 1] = '-avoid_negative_ts'
-        args[#args + 1] = 'make_zero'
-    end
-    args[#args + 1] = out
+    local args = {
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+        '-progress', progress_path, '-nostats',
+        '-ss', string.format('%.3f', ch.time),
+        '-i', src,
+        '-t', string.format('%.3f', duration),
+        '-map', '0:v:0', '-map', '0:a:0',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '192k',
+        '-movflags', '+faststart',
+        part_path,
+    }
 
-    mp.osd_message(string.format('Chapters: exporting %d/%d (%s)…',
-        current + 1, #chapters, exact and 'exact' or 'copy'), 3)
+    export_jobs[#export_jobs + 1] = {
+        label = string.format('%d/%d', current + 1, #chapters),
+        duration = duration,
+        part_path = part_path,
+        final_path = final_path,
+        progress_path = progress_path,
+    }
+    export_timer:resume()
+    mp.osd_message(string.format('Chapters: exporting %d/%d…',
+        current + 1, #chapters), 3)
     utils.subprocess_detached({ args = args, cancellable = false })
 end
 
@@ -258,10 +290,8 @@ local function open_menu()
         { title = 'Append current chapter → _chapters.txt',
           hint = current ~= nil and format_youtube_time(chapters[current + 1].time) or '-',
           value = 'script-binding chapters/append-current' },
-        { title = 'Current chapter → clip (fast copy)',
-          hint = 'mkv', value = 'script-binding chapters/export-clip-copy' },
-        { title = 'Current chapter → clip (exact re-encode)',
-          hint = 'mp4', value = 'script-binding chapters/export-clip-encode' },
+        { title = 'Current chapter → clip (mp4, exact)',
+          hint = 'encode', value = 'script-binding chapters/export-clip' },
         { title = '', selectable = false, separator = true },
         header('Chapters'),
     }
@@ -295,5 +325,4 @@ mp.add_key_binding(nil, 'menu', open_menu)
 mp.add_key_binding(nil, 'export-youtube', function() local c = require_chapters() if c then export_youtube(c) end end)
 mp.add_key_binding(nil, 'export-ffmetadata', function() local c = require_chapters() if c then export_ffmetadata(c) end end)
 mp.add_key_binding(nil, 'append-current', function() local c = require_chapters() if c then append_current(c) end end)
-mp.add_key_binding(nil, 'export-clip-copy', function() local c = require_chapters() if c then export_clip_current(c, false) end end)
-mp.add_key_binding(nil, 'export-clip-encode', function() local c = require_chapters() if c then export_clip_current(c, true) end end)
+mp.add_key_binding(nil, 'export-clip', function() local c = require_chapters() if c then export_clip_current(c) end end)
