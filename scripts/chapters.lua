@@ -177,8 +177,14 @@ local export_timer = mp.add_periodic_timer(0.5, function()
         if f then
             local content = f:read('*a')
             f:close()
-            -- out_time_us / out_time_ms are both microseconds in ffmpeg.
-            local t = content:match('out_time_us=(%d+)') or content:match('out_time_ms=(%d+)')
+            -- ffmpeg appends progress blocks, so take the LAST out_time value,
+            -- not the first (match would freeze the percentage at the initial
+            -- sample). out_time_us / out_time_ms are both microseconds.
+            local t
+            for v in content:gmatch('out_time_us=(-?%d+)') do t = v end
+            if not t then
+                for v in content:gmatch('out_time_ms=(-?%d+)') do t = v end
+            end
             if t and job.duration > 0 then
                 pct = math.min(99, math.floor(t / 1000000 / job.duration * 100))
             end
@@ -249,7 +255,7 @@ local function export_clip_current(chapters)
         '-t', string.format('%.3f', duration),
         '-map', '0:v:0', '-map', '0:a:0',
         '-map_chapters', '-1',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '192k',
         '-movflags', '+faststart',
         '-f', 'mp4', -- .part extension is unguessable, muxer must be explicit
