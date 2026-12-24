@@ -2,13 +2,14 @@
 -- to YouTube-style timestamps or FFmetadata, next to the source file.
 --
 -- Usage (bound in input.conf):
---     Alt+c — open chapter menu
+--     Alt+c - open chapter menu
 --
 -- Menu:
---     Export all → <name>_chapters.txt      (YouTube-style "0:00 Title" lines)
---     Export all → <name>_chapters.ffmetadata (ffmpeg -map_metadata 1 ...)
---     Append current chapter → _chapters.txt (build a list manually)
---     [chapter list] — click to seek, current chapter is highlighted
+--     Export all to <name>_chapters.txt        (YouTube-style "0:00 Title" lines)
+--     Export all to <name>_chapters.ffmetadata (ffmpeg -map_metadata 1 ...)
+--     Append current chapter to _chapters.txt  (build a list manually)
+--     Current chapter to clip (mp4, exact)
+--     [chapter list] - click to seek, current chapter is highlighted
 
 local utils = require 'mp.utils'
 
@@ -185,8 +186,14 @@ local export_timer = mp.add_periodic_timer(0.5, function()
         end
         if done then
             os.remove(job.progress_path)
-            os.rename(job.part_path, job.final_path)
-            mp.osd_message('Chapters: ✔ exported ' .. job.label, 3)
+            local ok = os.rename(job.part_path, job.final_path)
+            if ok and utils.file_info(job.final_path) then
+                mp.osd_message('Chapters: exported ' .. job.label, 3)
+            else
+                mp.msg.error('chapters.lua: rename failed: ' ..
+                    job.part_path .. ' to ' .. job.final_path)
+                mp.osd_message('Chapters: encoded, but rename failed (.part kept)', 3)
+            end
             table.remove(export_jobs, i)
         elseif pct then
             job.stall = 0
@@ -245,6 +252,7 @@ local function export_clip_current(chapters)
         '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '192k',
         '-movflags', '+faststart',
+        '-f', 'mp4', -- .part extension is unguessable, muxer must be explicit
         part_path,
     }
 
@@ -284,14 +292,14 @@ local function open_menu()
 
     local items = {
         header('Export (' .. #chapters .. ' chapters)'),
-        { title = 'All → ' .. get_stem() .. '_chapters.txt',
+        { title = 'All to ' .. get_stem() .. '_chapters.txt',
           hint = 'YouTube', value = 'script-binding chapters/export-youtube' },
-        { title = 'All → ' .. get_stem() .. '_chapters.ffmetadata',
+        { title = 'All to ' .. get_stem() .. '_chapters.ffmetadata',
           hint = 'ffmpeg', value = 'script-binding chapters/export-ffmetadata' },
-        { title = 'Append current chapter → _chapters.txt',
+        { title = 'Append current chapter to _chapters.txt',
           hint = current ~= nil and format_youtube_time(chapters[current + 1].time) or '-',
           value = 'script-binding chapters/append-current' },
-        { title = 'Current chapter → clip (mp4, exact)',
+        { title = 'Current chapter to clip (mp4, exact)',
           hint = 'encode', value = 'script-binding chapters/export-clip' },
         { title = '', selectable = false, separator = true },
         header('Chapters'),

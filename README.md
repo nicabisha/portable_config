@@ -148,10 +148,10 @@ local file with embedded chapters (streams are refused).
 | Menu entry | Action |
 |-----|--------|
 | Chapters list | Every chapter with its timestamp — click to seek; the current chapter is highlighted |
-| All → `<name>_chapters.txt` | Export all chapters as YouTube-style lines (`0:00 Title`) |
-| All → `<name>_chapters.ffmetadata` | Export as FFmetadata; re-inject with `ffmpeg -i in.mkv -i in_chapters.ffmetadata -map_metadata 1 -c copy out.mkv`. Remuxing via convert.lua also carries chapters losslessly |
-| Append current chapter → `_chapters.txt` | Append a `timestamp title` line for the chapter you're sitting in, to build a list incrementally |
-| Current chapter → clip (mp4, exact) | Cut the current chapter to `<name>_chNN_<title>.mp4` — H.264/AAC re-encode (`ultrafast`, CRF 20) with frame-exact boundaries. Stream copy was tried and removed: cuts that aren't keyframe-aligned produce broken timestamps |
+| All to `<name>_chapters.txt` | Export all chapters as YouTube-style lines (`0:00 Title`) |
+| All to `<name>_chapters.ffmetadata` | Export as FFmetadata; re-inject with `ffmpeg -i in.mkv -i in_chapters.ffmetadata -map_metadata 1 -c copy out.mkv`. Remuxing via convert.lua also carries chapters losslessly |
+| Append current chapter to `_chapters.txt` | Append a `timestamp title` line for the chapter you're sitting in, to build a list incrementally |
+| Current chapter to clip (mp4, exact) | Cut the current chapter to `<name>_chNN_<title>.mp4` — H.264/AAC re-encode (`ultrafast`, CRF 20) with frame-exact boundaries. Stream copy was tried and removed: cuts that aren't keyframe-aligned produce broken timestamps |
 
 Both text exports are written next to the source file, and clip exports use
 auto-uniqued filenames (`_2`, `_3`, …). Export-all overwrites the txt,
