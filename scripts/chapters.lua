@@ -186,13 +186,15 @@ local function export_clip_current(chapters, exact)
     local stem = get_stem() .. '_ch' .. string.format('%02d', current + 1) .. '_' .. name
     local out = unique_output_path(get_output_directory(), stem, exact and 'mp4' or 'mkv')
 
-    local args = {
-        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-n',
-        '-ss', string.format('%.3f', ch.time),
-        '-i', src,
-        '-t', string.format('%.3f', duration),
-    }
+    local args = { 'ffmpeg', '-hide_banner', '-loglevel', 'error', '-n' }
     if exact then
+        -- Input seeking + re-encode is frame-exact.
+        args[#args + 1] = '-ss'
+        args[#args + 1] = string.format('%.3f', ch.time)
+        args[#args + 1] = '-i'
+        args[#args + 1] = src
+        args[#args + 1] = '-t'
+        args[#args + 1] = string.format('%.3f', duration)
         local extra = {
             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
             '-c:a', 'aac', '-b:a', '192k',
@@ -200,6 +202,20 @@ local function export_clip_current(chapters, exact)
         }
         for _, a in ipairs(extra) do args[#args + 1] = a end
     else
+        -- Stream copy starts at keyframes, so a plain '-ss <start> -i' would
+        -- keep the whole GOP before the chapter start (bleeding in the end of
+        -- the previous chapter). Two-stage seeking fixes this: input-seek to
+        -- ~10s before the start (fast), then output-seek the rest, which
+        -- drops every packet before the exact point.
+        local lead = math.min(ch.time, 10)
+        args[#args + 1] = '-ss'
+        args[#args + 1] = string.format('%.3f', ch.time - lead)
+        args[#args + 1] = '-i'
+        args[#args + 1] = src
+        args[#args + 1] = '-ss'
+        args[#args + 1] = string.format('%.3f', lead)
+        args[#args + 1] = '-t'
+        args[#args + 1] = string.format('%.3f', duration)
         args[#args + 1] = '-c'
         args[#args + 1] = 'copy'
         args[#args + 1] = '-avoid_negative_ts'
