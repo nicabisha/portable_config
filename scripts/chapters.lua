@@ -241,6 +241,7 @@ local function export_clip_current(chapters)
         '-i', src,
         '-t', string.format('%.3f', duration),
         '-map', '0:v:0', '-map', '0:a:0',
+        '-map_chapters', '-1',
         '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '20', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '192k',
         '-movflags', '+faststart',
