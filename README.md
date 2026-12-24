@@ -151,10 +151,13 @@ local file with embedded chapters (streams are refused).
 | All → `<name>_chapters.txt` | Export all chapters as YouTube-style lines (`0:00 Title`) |
 | All → `<name>_chapters.ffmetadata` | Export as FFmetadata; re-inject with `ffmpeg -i in.mkv -i in_chapters.ffmetadata -map_metadata 1 -c copy out.mkv`. Remuxing via convert.lua also carries chapters losslessly |
 | Append current chapter → `_chapters.txt` | Append a `timestamp title` line for the chapter you're sitting in, to build a list incrementally |
+| Current chapter → clip (fast copy) | Cut the current chapter to `<name>_chNN_<title>.mkv` with `-c copy` — lossless and instant, boundaries snap to keyframes |
+| Current chapter → clip (exact re-encode) | Same, but re-encoded to H.264/AAC `<name>_chNN_<title>.mp4` for frame-exact boundaries (slower) |
 
-Both exports are written next to the source file. Export-all overwrites the
-txt, append-current adds to it — so you can export a full list first and
-append corrections later.
+Both text exports are written next to the source file, and clip exports use
+auto-uniqued filenames (`_2`, `_3`, …). Export-all overwrites the txt,
+append-current adds to it — so you can export a full list first and append
+corrections later.
 
 ## Configuration notes
 

@@ -129,6 +129,89 @@ local function append_current(chapters)
     end
 end
 
+-- Collapse a chapter title into a safe filename component.
+local function sanitize_filename(name)
+    local valid = '-_.() abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    local t = {}
+    for i = 1, #name do
+        local c = name:sub(i, i)
+        if string.find(valid, c, 1, true) then
+            t[#t + 1] = c
+        else
+            t[#t + 1] = '_'
+        end
+    end
+    local s = table.concat(t):gsub('_+', '_'):gsub('^_+', ''):gsub('_+$', '')
+    return s ~= '' and s or ''
+end
+
+local function unique_output_path(dir, stem, ext)
+    local candidate = utils.join_path(dir, stem .. '.' .. ext)
+    if not utils.file_info(candidate) then return candidate end
+    local i = 2
+    while true do
+        candidate = utils.join_path(dir, string.format('%s_%d.%s', stem, i, ext))
+        if not utils.file_info(candidate) then return candidate end
+        i = i + 1
+    end
+end
+
+-- Cut the current chapter out of the file with ffmpeg, sub-cut style but with
+-- the timestamps taken from the chapter list.
+--   exact=false: stream copy (-c copy) — lossless, instant, boundaries snap
+--                to keyframes (chapters are usually keyframe-aligned)
+--   exact=true:  re-encode to H.264/AAC — frame-exact boundaries, slower
+local function export_clip_current(chapters, exact)
+    local src = mp.get_property('path')
+    if not src or is_url(src) then
+        mp.osd_message('Chapters: streams are not supported', 2)
+        return
+    end
+    local current = mp.get_property_number('chapter')
+    if not current or not chapters[current + 1] then
+        mp.osd_message('Chapters: no current chapter', 2)
+        return
+    end
+    local ch = chapters[current + 1]
+    local duration = ch.end_time - ch.time
+    if duration <= 0 then
+        mp.osd_message('Chapters: invalid chapter length', 2)
+        return
+    end
+
+    local name = sanitize_filename(ch.title)
+    if name == '' then
+        name = 'chapter_' .. string.format('%02d', current + 1)
+    end
+    local stem = get_stem() .. '_ch' .. string.format('%02d', current + 1) .. '_' .. name
+    local out = unique_output_path(get_output_directory(), stem, exact and 'mp4' or 'mkv')
+
+    local args = {
+        'ffmpeg', '-hide_banner', '-loglevel', 'error', '-n',
+        '-ss', string.format('%.3f', ch.time),
+        '-i', src,
+        '-t', string.format('%.3f', duration),
+    }
+    if exact then
+        local extra = {
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '192k',
+            '-movflags', '+faststart',
+        }
+        for _, a in ipairs(extra) do args[#args + 1] = a end
+    else
+        args[#args + 1] = '-c'
+        args[#args + 1] = 'copy'
+        args[#args + 1] = '-avoid_negative_ts'
+        args[#args + 1] = 'make_zero'
+    end
+    args[#args + 1] = out
+
+    mp.osd_message(string.format('Chapters: exporting %d/%d (%s)…',
+        current + 1, #chapters, exact and 'exact' or 'copy'), 3)
+    utils.subprocess_detached({ args = args, cancellable = false })
+end
+
 local function header(text)
     return { title = text, selectable = false, muted = true, italic = true }
 end
@@ -159,6 +242,10 @@ local function open_menu()
         { title = 'Append current chapter → _chapters.txt',
           hint = current ~= nil and format_youtube_time(chapters[current + 1].time) or '-',
           value = 'script-binding chapters/append-current' },
+        { title = 'Current chapter → clip (fast copy)',
+          hint = 'mkv', value = 'script-binding chapters/export-clip-copy' },
+        { title = 'Current chapter → clip (exact re-encode)',
+          hint = 'mp4', value = 'script-binding chapters/export-clip-encode' },
         { title = '', selectable = false, separator = true },
         header('Chapters'),
     }
@@ -192,3 +279,5 @@ mp.add_key_binding(nil, 'menu', open_menu)
 mp.add_key_binding(nil, 'export-youtube', function() local c = require_chapters() if c then export_youtube(c) end end)
 mp.add_key_binding(nil, 'export-ffmetadata', function() local c = require_chapters() if c then export_ffmetadata(c) end end)
 mp.add_key_binding(nil, 'append-current', function() local c = require_chapters() if c then append_current(c) end end)
+mp.add_key_binding(nil, 'export-clip-copy', function() local c = require_chapters() if c then export_clip_current(c, false) end end)
+mp.add_key_binding(nil, 'export-clip-encode', function() local c = require_chapters() if c then export_clip_current(c, true) end end)
