@@ -438,7 +438,7 @@ function draw_menu()
     
     for i, opt in ipairs(menu_options) do
         if i == menu_cursor then
-            ass = ass .. "{\\c&H00FFFF&}▶ " .. opt.label .. "\\N"
+            ass = ass .. "{\\c&H00FFFF&}> " .. opt.label .. "\\N"
         else
             ass = ass .. "{\\c&HFFFFFF&}  " .. opt.label .. "\\N"
         end
@@ -460,6 +460,23 @@ function menu_enter()
     local selected = menu_options[menu_cursor]
     close_menu()
     if selected and selected.action then selected.action() end
+end
+
+-- (Re)open the OSD menu. Re-adding the forced key bindings makes chained
+-- menus possible: menu_enter closes the current menu before running the
+-- selected action, so an action that calls this helper opens the next page.
+function open_subcut_menu(title, options)
+    menu_title = title
+    menu_options = options
+    menu_cursor = 1
+    menu_active = true
+
+    mp.add_forced_key_binding("UP", "menu-up", menu_up)
+    mp.add_forced_key_binding("DOWN", "menu-down", menu_down)
+    mp.add_forced_key_binding("ENTER", "menu-enter", menu_enter)
+    mp.add_forced_key_binding("ESC", "menu-esc", close_menu)
+
+    draw_menu()
 end
 
 ------------------------------
@@ -766,11 +783,261 @@ function cut_video_fragment_raw()
 end
 
 ------------------------------
+-- Chapter Cutting
+------------------------------
+
+-- Returns an array of {index, start_time, end_time, title}, or nil if the
+-- file has no chapters.
+function get_chapter_list()
+    local chapters = mp.get_property_native("chapter-list")
+    if not chapters or #chapters == 0 then return nil end
+    local duration = mp.get_property_number("duration")
+    local result = {}
+    for i, ch in ipairs(chapters) do
+        local title = tostring(ch.title or ""):gsub("[\r\n]+", " ")
+        if title == "" then title = "Chapter " .. i end
+        result[#result + 1] = {
+            index = i,
+            start_time = ch.time,
+            end_time = (chapters[i + 1] and chapters[i + 1].time) or duration or ch.time,
+            title = title,
+        }
+    end
+    return result
+end
+
+function sanitize_chapter_title(name)
+    local valid_characters = "-_.() abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    local t = {}
+    for i = 1, #name do
+        local c = name:sub(i, i)
+        if string.find(valid_characters, c, 1, true) then
+            t[#t + 1] = c
+        else
+            t[#t + 1] = "_"
+        end
+    end
+    local s = table.concat(t)
+    s = s:gsub("_+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    return s
+end
+
+function unique_chapter_output(path)
+    if not utils.file_info(path) then return path end
+    local stem, ext = path:match("^(.*)(%.[^.]+)$")
+    local i = 2
+    while true do
+        local candidate = string.format("%s_%d%s", stem, i, ext)
+        if not utils.file_info(candidate) then return candidate end
+        i = i + 1
+    end
+end
+
+-- Resolve the subtitle source the same way the fragment cuts do:
+-- memorized track first, then auto-detected external file.
+-- Returns "embedded" | "external" | "none" (plus the external path).
+function resolve_chapter_sub_source()
+    if active_sub_stream then
+        if active_sub_stream.is_external then
+            return "external", active_sub_stream.external_filename
+        end
+        return "embedded", nil
+    end
+    local f, path = get_active_subtitle_file()
+    if f then
+        f:close()
+        return "external", path
+    end
+    return "none", nil
+end
+
+-- Cut a single chapter out of the file. Unlike the manual fragment cuts
+-- (which stream-copy the video and break on non-keyframe boundaries),
+-- chapter cuts always re-encode with input seeking, so boundaries are
+-- frame-exact regardless of where the chapter mark sits.
+--   mode "raw":  no subtitles, x264 veryfast crf20
+--   mode "soft": x264 veryfast crf20 + subtitle muxed in (mov_text)
+--   mode "hard": subtitle burned in via nvenc, mirroring the manual hardsub
+function cut_chapter_fragment(ch, mode)
+    local video_path = mp.get_property("path")
+    if video_path == nil or video_path:sub(1, 4) == "http" then
+        mp.osd_message("Cannot cut chapters from a web stream", 2)
+        return
+    end
+
+    local t = ch.end_time - ch.start_time
+    if t <= 0 then
+        mp.osd_message("Invalid chapter length", 2)
+        return
+    end
+
+    -- Store as the active fragment so ctrl+w / ctrl+e replay this chapter too
+    start_timestamp = ch.start_time
+    end_timestamp = ch.end_time
+
+    local safe_title = sanitize_chapter_title(ch.title)
+    if safe_title == "" then safe_title = "chapter_" .. string.format("%02d", ch.index) end
+
+    local suffix = ""
+    if mode == "raw" then suffix = ".raw" end
+    if mode == "soft" then suffix = ".softsub" end
+    if mode == "hard" then suffix = ".hardsub" end
+
+    local out_path = unique_chapter_output(table.concat({
+        get_output_directory(), "/", mp.get_property("filename/no-ext"),
+        ".ch", string.format("%02d", ch.index), "_", safe_title, suffix, ".mp4"
+    }))
+
+    local primaries = mp.get_property("video-params/primaries")
+    local is_hdr = (primaries and string.match(primaries, "bt2020"))
+    local pix_fmt = is_hdr and "p010le" or "yuv420p"
+
+    local args = {
+        "cmd", "/c", "start", "cmd", "/c",
+        ffmpeg_path, "-y",
+        "-hide_banner", "-v", "warning", "-stats",
+        "-ss", string.format("%.3f", ch.start_time),
+        "-i", video_path,
+        "-t", string.format("%.3f", t),
+        "-map", "0:v:0",
+        "-map", "0:a:0",
+        "-map_chapters", "-1",
+    }
+
+    if mode == "hard" then
+        local sub_source, ext_sub_path = resolve_chapter_sub_source()
+        if sub_source == "none" then
+            mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+            return
+        end
+        local vf
+        if sub_source == "embedded" then
+            vf = "subtitles=" .. escape_ffmpeg_path(video_path) .. ":si=" .. active_sub_stream.si .. ":force_style=\'FontName=Arial,FontSize=22\',setpts=PTS-STARTPTS"
+        else
+            vf = "subtitles=" .. escape_ffmpeg_path(ext_sub_path) .. ":force_style=\'FontName=Arial,FontSize=22\',setpts=PTS-STARTPTS"
+        end
+
+        -- Adaptive Mirror Detection (same as the manual hardsub cut)
+        local v_codec = mp.get_property("video-format")
+        local out_codec = "h264_nvenc"
+        if v_codec and string.match(v_codec, "hevc") then out_codec = "hevc_nvenc" end
+
+        table.insert(args, "-c:v")
+        table.insert(args, out_codec)
+        table.insert(args, "-pix_fmt")
+        table.insert(args, pix_fmt)
+        table.insert(args, "-preset")
+        table.insert(args, "p4")
+        table.insert(args, "-cq")
+        table.insert(args, "23")
+        if is_hdr then
+            table.insert(args, "-color_primaries")
+            table.insert(args, "bt2020")
+            table.insert(args, "-color_trc")
+            table.insert(args, "smpte2084")
+            table.insert(args, "-colorspace")
+            table.insert(args, "bt2020nc")
+        end
+        table.insert(args, "-c:a")
+        table.insert(args, "aac")
+        table.insert(args, "-ac")
+        table.insert(args, "2")
+        table.insert(args, "-vf")
+        table.insert(args, vf)
+    else
+        table.insert(args, "-c:v")
+        table.insert(args, "libx264")
+        table.insert(args, "-preset")
+        table.insert(args, "veryfast")
+        table.insert(args, "-crf")
+        table.insert(args, "20")
+        table.insert(args, "-pix_fmt")
+        table.insert(args, pix_fmt)
+        table.insert(args, "-c:a")
+        table.insert(args, "aac")
+        table.insert(args, "-ac")
+        table.insert(args, "2")
+
+        if mode == "soft" then
+            local sub_source, ext_sub_path = resolve_chapter_sub_source()
+            if sub_source == "none" then
+                mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+                return
+            end
+            if sub_source == "embedded" then
+                table.insert(args, "-map")
+                table.insert(args, "0:" .. active_sub_stream.ff_index)
+                table.insert(args, "-c:s")
+                table.insert(args, "mov_text")
+            else
+                -- external file as second input, seeked to the chapter start
+                -- (inserted right after "-i", video_path, which sits at #15)
+                table.insert(args, 16, ext_sub_path)
+                table.insert(args, 16, "-i")
+                table.insert(args, 16, string.format("%.3f", ch.start_time))
+                table.insert(args, 16, "-ss")
+                table.insert(args, "-map")
+                table.insert(args, "1:0")
+                table.insert(args, "-c:s")
+                table.insert(args, "mov_text")
+            end
+        end
+
+        table.insert(args, "-movflags")
+        table.insert(args, "+faststart")
+    end
+
+    table.insert(args, out_path)
+
+    mp.osd_message("Cutting chapter " .. ch.index .. " (" .. mode .. ")...", 3)
+    utils.subprocess_detached({ args = args, cancellable = false })
+end
+
+function menu_cut_chapter()
+    local video_path = mp.get_property("path")
+    if video_path == nil or video_path:sub(1, 4) == "http" then
+        mp.osd_message("Cannot cut chapters from a web stream", 2)
+        return
+    end
+
+    local chapters = get_chapter_list()
+    if not chapters then
+        mp.osd_message("This file has no chapters", 2)
+        return
+    end
+
+    local function format_chapter_time(t)
+        local h = math.floor(t / 3600)
+        local m = math.floor(t / 60) % 60
+        local s = math.floor(t % 60)
+        if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
+        return string.format("%d:%02d", m, s)
+    end
+
+    local options = {}
+    for _, ch in ipairs(chapters) do
+        options[#options + 1] = {
+            label = string.format("%2d. [%s] %s", ch.index, format_chapter_time(ch.start_time), ch.title),
+            action = function()
+                open_subcut_menu("Cut Chapter " .. ch.index .. " with:", {
+                    { label = "No subs (re-encode)",       action = function() cut_chapter_fragment(ch, "raw") end },
+                    { label = "Softsub (embed subtitle)",  action = function() cut_chapter_fragment(ch, "soft") end },
+                    { label = "Hardsub (burn subtitle)",   action = function() cut_chapter_fragment(ch, "hard") end },
+                })
+            end,
+        }
+    end
+
+    open_subcut_menu("Cut Which Chapter?", options)
+end
+
+------------------------------
 -- Keybindings
 ------------------------------
 
 mp.add_key_binding("ctrl+shift+s", "extract-embedded-subtitles", extract_embedded_subtitles)
 mp.add_key_binding("ctrl+shift+h", "menu-hardsub-full-video", menu_hardsub_full_video)
+mp.add_key_binding("alt+shift+c", "cut-chapter-menu", menu_cut_chapter)
 
 mp.add_key_binding("w", "set-start-timestamp", set_start_timestamp)
 mp.add_key_binding("e", "set-end-timestamp", set_end_timestamp)

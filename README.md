@@ -124,6 +124,7 @@ Custom bindings — everything else uses mpv defaults:
 | `l` | Toggle infinite loop for the current file |
 | `[` / `]` | Previous / next chapter |
 | `Alt+c` | Chapter menu — seek to any chapter, export all (YouTube txt / FFmetadata), or append the current chapter to a txt |
+| `Alt+Shift+c` | Cut chapter — pick a chapter, then No subs / Softsub / Hardsub (see sub-cut.lua) |
 | `Alt+s` | Cycle playlist sort mode (name/date, asc/desc) |
 
 ### sub-cut.lua
@@ -139,11 +140,13 @@ Clip fragments of the playing video with ffmpeg (saved next to the source file):
 | `ctrl+w` / `ctrl+e` | Replay from the start point / replay the last n seconds |
 | `ctrl+r` | Reset timestamps |
 | `ctrl+shift+s` / `ctrl+shift+h` | Select subtitle source / hardsub the full video |
+| `alt+shift+c` | Cut chapter — pick a chapter from an on-screen menu, then the cut mode: No subs (x264), Softsub (x264 + embedded text track), or Hardsub (nvenc burn-in). Unlike manual cuts (which stream-copy), chapter cuts always re-encode with input seeking, so boundaries are frame-exact even when the chapter mark isn't on a keyframe. Output: `<name>.chNN_<title>[.raw|.softsub|.hardsub].mp4`, auto-uniqued. Also arms `ctrl+w` / `ctrl+e` replay on the chosen chapter |
 
 ### chapters.lua
 
-Open with `Alt+c` — a popup menu for the current file's chapters. Requires a
-local file with embedded chapters (streams are refused).
+Open with `Alt+c` — a popup menu for the current file's chapters. Works for
+local files and streams (seeking works wherever mpv has a chapter list; text
+exports for streams are written to mpv's working directory).
 
 | Menu entry | Action |
 |-----|--------|
@@ -151,21 +154,10 @@ local file with embedded chapters (streams are refused).
 | All to `<name>_chapters.txt` | Export all chapters as YouTube-style lines (`0:00 Title`) |
 | All to `<name>_chapters.ffmetadata` | Export as FFmetadata; re-inject with `ffmpeg -i in.mkv -i in_chapters.ffmetadata -map_metadata 1 -c copy out.mkv`. Remuxing via convert.lua also carries chapters losslessly |
 | Append current chapter to `_chapters.txt` | Append a `timestamp title` line for the chapter you're sitting in, to build a list incrementally |
-| Current chapter to clip (mp4, exact) | Cut the current chapter to `<name>_chNN_<title>.mp4` — H.264/AAC re-encode (`ultrafast`, CRF 20) with frame-exact boundaries. Stream copy was tried and removed: cuts that aren't keyframe-aligned produce broken timestamps |
 
-Both text exports are written next to the source file, and clip exports use
-auto-uniqued filenames (`_2`, `_3`, …). Export-all overwrites the txt,
-append-current adds to it — so you can export a full list first and append
-corrections later.
-
-Clip exports run detached from mpv and report live progress on the OSD. They
-write to a `.mp4.part` file that is only renamed to its final name once ffmpeg
-finishes cleanly — so a `.part` file always means "incomplete or unverified":
-
-- closing mpv during an export does **not** kill it (ffmpeg keeps running); if
-  mpv isn't open to see the completion, the finished file stays as `.part` and
-  can be renamed by hand
-- if ffmpeg dies or stalls, the script cleans up the `.part` file after ~30s
+Both text exports are written next to the source file. Export-all overwrites
+the txt, append-current adds to it — so you can export a full list first and
+append corrections later. Video cutting lives in sub-cut.lua (`Alt+Shift+c`).
 
 ## Configuration notes
 

@@ -12,6 +12,7 @@ local SUB_CUT_ITEMS = {
     { title = "Cut video fragment (raw)",        hint = "Ctrl+V",       value = "script-binding sub_cut/cut-video-fragment-raw" },
     { title = "Select/extract subtitle source",  hint = "Ctrl+Shift+S", value = "script-binding sub_cut/extract-embedded-subtitles" },
     { title = "Hardsub full video",              hint = "Ctrl+Shift+H", value = "script-binding sub_cut/menu-hardsub-full-video" },
+    { title = "Cut chapter (pick chapter + mode)", hint = "Alt+Shift+C", value = "script-binding sub_cut/cut-chapter-menu" },
 }
 
 local KEY_LABELS = {
