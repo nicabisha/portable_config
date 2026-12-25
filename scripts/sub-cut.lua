@@ -10,7 +10,8 @@
 --     ctrl+e - replay the last n seconds until the end timestamp
 --     ctrl+r - reset timestamps
 -- 
---     ctrl+shift+s - select subtitle source for cutting (No extraction)
+--     ctrl+shift+s - export subtitle track(s) to files (with confirmation)
+--     (subtitle cuts ask which subtitle to use at export time)
 --     ctrl+shift+h - select subtitle and hardsub the full video
 
 local utils = require "mp.utils"
@@ -215,8 +216,9 @@ function is_image_sub(sub)
     return false
 end
 
--- The subtitle the cuts should use: the memorized track if one was picked
--- with Ctrl+Shift+S, else an auto-detected external file next to the video.
+-- The subtitle last picked at export time, else an auto-detected external
+-- file next to the video. (Exports now ask via pick_subtitle_for_export;
+-- this remains as a fallback resolver.)
 function resolve_remembered_sub()
     if active_sub_stream then return active_sub_stream end
     local f, path = get_active_subtitle_file()
@@ -225,6 +227,124 @@ function resolve_remembered_sub()
         return { is_external = true, external_filename = path, codec = subtitle_codec_from_path(path) }
     end
     return nil
+end
+
+-- Every subtitle track mpv knows about for the current file, in track
+-- order, plus a sidecar external file (next to the video) if mpv has not
+-- loaded it as a track. Each entry: {index, ff_index, si, lang, title,
+-- codec, is_external, external_filename}.
+function build_sub_track_list()
+    local tracks_count = mp.get_property_number("track-list/count") or 0
+    local subs = {}
+    local sub_si_counter = 0
+
+    for i = 0, tracks_count - 1 do
+        local track_type = mp.get_property(string.format("track-list/%d/type", i))
+        local is_external = mp.get_property_bool(string.format("track-list/%d/external", i))
+
+        if track_type == "sub" then
+            local ff_index = mp.get_property_number(string.format("track-list/%d/ff-index", i))
+            local lang = mp.get_property(string.format("track-list/%d/lang", i))
+            local title = mp.get_property(string.format("track-list/%d/title", i))
+            local codec = mp.get_property(string.format("track-list/%d/codec", i))
+            local ext_filename = nil
+            if is_external then
+                ext_filename = mp.get_property(string.format("track-list/%d/external-filename", i))
+            end
+            if lang == nil or lang == "" then lang = "und" end
+            if title == nil then title = "" end
+            if codec == nil then codec = "unknown" end
+
+            subs[#subs + 1] = {
+                index = i,
+                ff_index = ff_index,
+                si = sub_si_counter,
+                lang = lang,
+                title = title,
+                codec = codec,
+                is_external = is_external,
+                external_filename = ext_filename,
+            }
+            if not is_external then sub_si_counter = sub_si_counter + 1 end
+        end
+    end
+
+    -- Sidecar file sitting next to the video that mpv did not load.
+    local f, path = get_active_subtitle_file()
+    if f then
+        f:close()
+        local norm = function(p) return p and p:gsub("\\", "/"):lower() end
+        local already = false
+        for _, s in ipairs(subs) do
+            if norm(s.external_filename) == norm(path) then already = true break end
+        end
+        if not already then
+            subs[#subs + 1] = {
+                index = -1,
+                ff_index = nil,
+                si = nil,
+                lang = "und",
+                title = path:match("[^/\\]+$") or path,
+                codec = subtitle_codec_from_path(path),
+                is_external = true,
+                external_filename = path,
+            }
+        end
+    end
+
+    return subs
+end
+
+function sub_menu_label(sub)
+    local ext_mark = sub.is_external and "[Ext] " or ""
+    local label
+    if sub.index and sub.index >= 0 then
+        if sub.title ~= "" then
+            label = string.format("Track %d %s[%s] (%s) - %s", sub.index, ext_mark, sub.lang, sub.title, sub.codec)
+        else
+            label = string.format("Track %d %s[%s] - %s", sub.index, ext_mark, sub.lang, sub.codec)
+        end
+    else
+        label = string.format("%s%s - %s", ext_mark, sub.title, sub.codec)
+    end
+    if is_image_sub(sub) then label = label .. " (image)" end
+    return label
+end
+
+-- Ask which subtitle to use for an export. text_only=true (softsub cuts)
+-- hides image-based tracks. on_pick(sub) runs with the chosen track;
+-- ESC cancels the whole export. The menu opens on the track picked last
+-- time (or the currently displayed subtitle), so ENTER twice is enough
+-- in the common case.
+function pick_subtitle_for_export(text_only, on_pick)
+    local subs = build_sub_track_list()
+    local options = {}
+    local default_cursor = 1
+    local wanted = (active_sub_stream and active_sub_stream.index) or mp.get_property_number("sid")
+
+    for _, sub in ipairs(subs) do
+        if not (text_only and is_image_sub(sub)) then
+            if sub.index == wanted then default_cursor = #options + 1 end
+            options[#options + 1] = {
+                label = sub_menu_label(sub),
+                action = function()
+                    active_sub_stream = sub
+                    on_pick(sub)
+                end,
+            }
+        end
+    end
+
+    if #options == 0 then
+        if text_only then
+            mp.osd_message("No text subtitle tracks found in this file", 3)
+        else
+            mp.osd_message("No subtitle tracks found in this file", 3)
+        end
+        return
+    end
+
+    open_subcut_menu(text_only and "Which subtitle? (softsub)" or "Which subtitle?", options, default_cursor)
 end
 
 -- Build everything needed to burn `sub` into an encode:
@@ -443,7 +563,7 @@ function cut_audio_fragment()
     end
 end
 
-function cut_video_fragment()
+function cut_video_fragment(preset_sub)
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
@@ -455,37 +575,24 @@ function cut_video_fragment()
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
         
-        -- Smart Check: Embedded memory or External file
-        local sub_source = "none"
-        local ext_sub_path = nil
-        
-        if active_sub_stream then
-            if active_sub_stream.is_external then
-                sub_source = "external"
-                ext_sub_path = active_sub_stream.external_filename
-            else
-                sub_source = "embedded"
-            end
-        else
-            local f, path = get_active_subtitle_file()
-            if f then
-                ext_sub_path = path
-                sub_source = "external"
-                f:close()
-            end
-        end
-
-        if sub_source == "none" then
-            mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+        -- Ask which subtitle to use (the picker only offers text tracks
+        -- for softsub); the choice is passed back in on retry.
+        if not preset_sub then
+            pick_subtitle_for_export(true, function(chosen) cut_video_fragment(chosen) end)
             return
         end
+        active_sub_stream = preset_sub
 
         -- Image-based subs (PGS/DVD/DVB) are bitmaps: they cannot be
         -- converted to a text track for softsubbing. Burn them instead.
-        if is_image_sub(resolve_remembered_sub()) then
+        -- (The picker already hides them; this is a safety net.)
+        if is_image_sub(preset_sub) then
             mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub (Ctrl+C).", 4)
             return
         end
+
+        local sub_source = preset_sub.is_external and "external" or "embedded"
+        local ext_sub_path = preset_sub.external_filename
 
         mp.osd_message("Encoding Softsub Video from " .. seconds_to_time_string(start_timestamp) .. " to " .. seconds_to_time_string(end_timestamp), 2)
         local d = 0.2
@@ -544,7 +651,7 @@ function cut_video_fragment()
     end
 end
 
-function cut_video_fragment_with_subtitles()
+function cut_video_fragment_with_subtitles(preset_sub)
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
@@ -556,11 +663,12 @@ function cut_video_fragment_with_subtitles()
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
         
-        local sub = resolve_remembered_sub()
-        if not sub then
-            mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+        -- Ask which subtitle to use; the choice is passed back on retry.
+        if not preset_sub then
+            pick_subtitle_for_export(false, function(chosen) cut_video_fragment_with_subtitles(chosen) end)
             return
         end
+        local sub = preset_sub
         local hs = build_hardsub_spec(sub, video_path, start_timestamp, true)
 
         mp.osd_message("Encoding Hardsub Fragment from " .. seconds_to_time_string(start_timestamp) .. " to " .. seconds_to_time_string(end_timestamp), 2)
@@ -710,10 +818,12 @@ end
 -- (Re)open the OSD menu. Re-adding the forced key bindings makes chained
 -- menus possible: menu_enter closes the current menu before running the
 -- selected action, so an action that calls this helper opens the next page.
-function open_subcut_menu(title, options)
+function open_subcut_menu(title, options, start_cursor)
     menu_title = title
     menu_options = options
-    menu_cursor = 1
+    menu_cursor = start_cursor or 1
+    if menu_cursor < 1 then menu_cursor = 1 end
+    if menu_cursor > #options then menu_cursor = #options end
     menu_top = 1
     menu_active = true
 
@@ -773,89 +883,53 @@ function extract_embedded_subtitles()
     local video_filename = mp.get_property("filename/no-ext")
 
     if video_path == nil or video_path:sub(1, 4) == "http" then
-        mp.osd_message("Cannot select subtitles from a web stream", 2)
+        mp.osd_message("Cannot export subtitles from a web stream", 2)
         return
     end
 
-    local tracks_count = mp.get_property_number("track-list/count")
-    local available_subs = {}
-    local sub_si_counter = 0
-
-    for i = 0, tracks_count - 1 do
-        local track_type = mp.get_property(string.format("track-list/%d/type", i))
-        local is_external = mp.get_property_bool(string.format("track-list/%d/external", i))
-        
-        if track_type == "sub" then
-            local ff_index = mp.get_property_number(string.format("track-list/%d/ff-index", i))
-            local lang = mp.get_property(string.format("track-list/%d/lang", i))
-            local title = mp.get_property(string.format("track-list/%d/title", i))
-            local codec = mp.get_property(string.format("track-list/%d/codec", i))
-            local ext_filename = nil
-
-            if is_external then
-                ext_filename = mp.get_property(string.format("track-list/%d/external-filename", i))
-            end
-            
-            if lang == nil or lang == "" then lang = "und" end
-            if title == nil then title = "" end
-            if codec == nil then codec = "unknown" end
-            
-            table.insert(available_subs, {
-                index = i,
-                ff_index = ff_index,
-                si = sub_si_counter,
-                lang = lang,
-                title = title,
-                codec = codec,
-                is_external = is_external,
-                external_filename = ext_filename
-            })
-            
-            if not is_external then
-                sub_si_counter = sub_si_counter + 1
-            end
-        end
-    end
+    local available_subs = build_sub_track_list()
 
     if #available_subs == 0 then
-        mp.osd_message("No subtitles found", 2)
+        mp.osd_message("No embedded subtitles to export", 2)
         return
+    end
+
+    local embeds = {}
+    for _, s in ipairs(available_subs) do
+        if not s.is_external then table.insert(embeds, s) end
+    end
+    if #embeds == 0 then
+        mp.osd_message("No embedded subtitles to export", 2)
+        return
+    end
+
+    -- Standalone subtitle export: picking a track asks for confirmation
+    -- before anything is written to disk.
+    local function confirm_extract(title, tracks)
+        open_subcut_menu(title, {
+            { label = "Yes, extract", action = function() extract_all_to_folder(working_dir, video_path, video_filename, tracks) end },
+            { label = "No, cancel", action = function() end },
+        })
     end
 
     menu_options = {}
     table.insert(menu_options, {
         label = "Extract ALL embedded tracks to subfolder",
         action = function()
-            local embeds = {}
-            for _, s in ipairs(available_subs) do
-                if not s.is_external then table.insert(embeds, s) end
-            end
-            extract_all_to_folder(working_dir, video_path, video_filename, embeds)
+            confirm_extract("Extract all " .. #embeds .. " subtitle tracks?", embeds)
         end
     })
 
-    for _, sub in ipairs(available_subs) do
-        local label_text
-        local ext_mark = sub.is_external and "[Ext] " or ""
-        if sub.title ~= "" then
-            label_text = string.format("Remember Track %d %s[%s] (%s) - %s", sub.index, ext_mark, sub.lang, sub.title, sub.codec)
-        else
-            label_text = string.format("Remember Track %d %s[%s] - %s", sub.index, ext_mark, sub.lang, sub.codec)
-        end
-        
+    for _, sub in ipairs(embeds) do
         table.insert(menu_options, {
-            label = label_text,
+            label = "Export " .. sub_menu_label(sub),
             action = function()
-                -- Image-based tracks (PGS/DVD/DVB) can be memorized too:
-                -- hardsub cuts burn them via overlay (see build_hardsub_spec).
-                active_sub_stream = sub
-                active_sub_path = nil
-                mp.osd_message("Track " .. sub.index .. " memorized for cuts!", 3)
+                confirm_extract(string.format("Extract Track %d [%s] %s?", sub.index, sub.lang, sub.codec), { sub })
             end
         })
     end
 
-    open_subcut_menu("Select Subtitle to MEMORIZE:", menu_options)
+    open_subcut_menu("Export Subtitles:", menu_options)
 end
 
 ------------------------------
@@ -1099,7 +1173,7 @@ end
 --   mode "raw":  no subtitles, x264 veryfast crf20
 --   mode "soft": x264 veryfast crf20 + subtitle muxed in (mov_text)
 --   mode "hard": subtitle burned in via nvenc, mirroring the manual hardsub
-function cut_chapter_fragment(ch, mode)
+function cut_chapter_fragment(ch, mode, preset_sub)
     local video_path = mp.get_property("path")
     if video_path == nil or video_path:sub(1, 4) == "http" then
         mp.osd_message("Cannot cut chapters from a web stream", 2)
@@ -1137,12 +1211,12 @@ function cut_chapter_fragment(ch, mode)
     -- mapped from the overlay filter output instead of the raw stream.
     local hard_spec = nil
     if mode == "hard" then
-        local sub = resolve_remembered_sub()
-        if not sub then
-            mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+        -- Ask which subtitle to burn; the choice is passed back on retry.
+        if not preset_sub then
+            pick_subtitle_for_export(false, function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
             return
         end
-        hard_spec = build_hardsub_spec(sub, video_path, ch.start_time, true)
+        hard_spec = build_hardsub_spec(preset_sub, video_path, ch.start_time, true)
     end
 
     local enc = encode_paths(out_path, "mp4")
@@ -1213,11 +1287,14 @@ function cut_chapter_fragment(ch, mode)
         table.insert(args, "2")
 
         if mode == "soft" then
-            local sub = resolve_remembered_sub()
-            if not sub then
-                mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+            -- Ask which subtitle to embed; choice passed back on retry.
+            -- (Runs mid-args-build, but retrying from scratch is safe:
+            -- nothing has been written yet on this attempt.)
+            if not preset_sub then
+                pick_subtitle_for_export(true, function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
                 return
             end
+            local sub = preset_sub
             if is_image_sub(sub) then
                 mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub mode instead.", 4)
                 return

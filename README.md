@@ -139,14 +139,16 @@ Clip fragments of the playing video with ffmpeg (saved next to the source file):
 | `ctrl+c` | Cut video fragment (hardcoded subtitles) |
 | `ctrl+w` / `ctrl+e` | Replay from the start point / replay the last n seconds |
 | `ctrl+r` | Reset timestamps |
-| `ctrl+shift+s` / `ctrl+shift+h` | Select subtitle source / hardsub the full video |
+| `ctrl+shift+s` / `ctrl+shift+h` | Export subtitle track(s) to files (with confirmation) / hardsub the full video |
 | `alt+shift+c` | Cut chapter — pick a chapter from a scrolling on-screen menu (15 shown at a time; the top entry is always the current chapter, and the current chapter is also marked `(current)` in the full list), then the cut mode: No subs (x264), Softsub (x264 + embedded text track), or Hardsub (nvenc burn-in). Unlike manual cuts (which stream-copy), chapter cuts always re-encode with input seeking, so boundaries are frame-exact even when the chapter mark isn't on a keyframe. Output: `<name>.chNN_<title>[.raw|.softsub|.hardsub].mp4`, auto-uniqued. Also arms `ctrl+w` / `ctrl+e` replay on the chosen chapter |
 
 Hardsub modes (`ctrl+c`, `ctrl+shift+h`, chapter Hardsub) burn both kinds of
 subtitle track: text-based subs (ASS/SSA/SRT/...) are rendered with libass,
 and image-based subs (PGS `.sup`, DVD/VobSub, DVB, XSUB) are composited with
-ffmpeg's `overlay` filter — memorize any track with `ctrl+shift+s` and it
-works either way. Image-based tracks cannot be softsubbed (bitmaps can't
+ffmpeg's `overlay` filter. Subtitle cuts (`ctrl+x`, `ctrl+c`, chapter
+Softsub/Hardsub) ask which subtitle track to use at export time — the menu
+opens on the track you picked last time (or the one currently displayed),
+so no pre-selection step is needed. Image-based tracks cannot be softsubbed (bitmaps can't
 become a text track), so softsub cuts refuse them with a pointer to use
 Hardsub instead. "Extract ALL" copies image tracks out as `.sup`/`.sub`
 files. External `.sup`/`.idx` files next to the video are auto-detected too.
