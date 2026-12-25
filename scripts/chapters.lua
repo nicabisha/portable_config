@@ -165,7 +165,6 @@ local function open_menu()
         { title = 'Append current chapter to _chapters.txt',
           hint = current ~= nil and format_youtube_time(chapters[current + 1].time) or '-',
           value = 'script-binding chapters/append-current' },
-        { title = '', selectable = false, separator = true },
         header('Chapters'),
     }
 
