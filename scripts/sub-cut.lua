@@ -1385,9 +1385,59 @@ function menu_cut_chapter()
     open_subcut_menu("Cut Which Chapter?", options)
 end
 
+-- Clickable launcher menu (the "Cut" button in uosc's bottom bar).
+-- Mirrors the convert/chapters uosc menus on purpose, for longevity:
+-- same open-menu JSON schema (title/hint/value/selectable/muted/italic),
+-- muted header rows instead of separator items (uosc pads separators
+-- into oversized gaps), and items that invoke our own script-binding
+-- names rather than synthetic keypresses -- so remapping the keyboard
+-- bindings later cannot break the menu.
+function open_cut_menu()
+    local path = mp.get_property("path")
+    if not path or path == "" then
+        mp.osd_message("Cut: no file loaded", 3)
+        return
+    end
+
+    local function header(title)
+        return { title = title, selectable = false, muted = true, italic = true }
+    end
+    local function item(title, hint, binding)
+        return { title = title, hint = hint, value = "script-binding sub_cut/" .. binding }
+    end
+    local function mark(ts) return ts and seconds_to_time_string(ts) or "--" end
+
+    local items = {
+        header("Fragment marks"),
+        item("Set start here", "w  " .. mark(start_timestamp), "set-start-timestamp"),
+        item("Set end here", "e  " .. mark(end_timestamp), "set-end-timestamp"),
+        item("Replay from start", "ctrl+w", "replay-from-the-start-timestamp"),
+        item("Replay last seconds", "ctrl+e", "replay-the-last-n-seconds-until-the-end-timestamp"),
+        item("Reset marks", "ctrl+r", "reset-timestamps"),
+        header("Cut fragment"),
+        item("Audio only", "ctrl+z", "cut-audio-fragment"),
+        item("Video + soft subtitles", "ctrl+x", "cut-video-fragment"),
+        item("Video + hard subtitles", "ctrl+c", "cut-video-fragment-with-subtitles"),
+        item("Video, no subtitles", "ctrl+v", "cut-video-fragment-raw"),
+        header("Chapters & full video"),
+        item("Cut a chapter...", "alt+shift+c", "cut-chapter-menu"),
+        item("Hardsub full video...", "ctrl+shift+h", "menu-hardsub-full-video"),
+        item("Export subtitles...", "ctrl+shift+s", "extract-embedded-subtitles"),
+    }
+
+    mp.commandv("script-message-to", "uosc", "open-menu", utils.format_json({
+        type = "sub_cut",
+        title = "Cut / clip",
+        items = items,
+    }))
+end
+
 ------------------------------
 -- Keybindings
 ------------------------------
+
+-- No default key: opened from the uosc "Cut" button (or script-binding).
+mp.add_key_binding(nil, "open", open_cut_menu)
 
 mp.add_key_binding("ctrl+shift+s", "extract-embedded-subtitles", extract_embedded_subtitles)
 mp.add_key_binding("ctrl+shift+h", "menu-hardsub-full-video", menu_hardsub_full_video)

@@ -1,6 +1,7 @@
 local utils = require 'mp.utils'
 
 local SUB_CUT_ITEMS = {
+    { title = "Open Cut / clip menu",            hint = "Cut button",   value = "script-binding sub_cut/open" },
     { title = "Set start timestamp",             hint = "W",            value = "script-binding sub_cut/set-start-timestamp" },
     { title = "Set end timestamp",               hint = "E",            value = "script-binding sub_cut/set-end-timestamp" },
     { title = "Replay from start",               hint = "Ctrl+W",       value = "script-binding sub_cut/replay-from-the-start-timestamp" },

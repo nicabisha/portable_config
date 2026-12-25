@@ -141,6 +141,7 @@ Clip fragments of the playing video with ffmpeg (saved next to the source file):
 | `ctrl+r` | Reset timestamps |
 | `ctrl+shift+s` / `ctrl+shift+h` | Export subtitle track(s) to files (with confirmation) / hardsub the full video |
 | `alt+shift+c` | Cut chapter — pick a chapter from a scrolling on-screen menu (15 shown at a time; the top entry is always the current chapter, and the current chapter is also marked `(current)` in the full list), then the cut mode: No subs (x264), Softsub (x264 + embedded text track), or Hardsub (nvenc burn-in). Unlike manual cuts (which stream-copy), chapter cuts always re-encode with input seeking, so boundaries are frame-exact even when the chapter mark isn't on a keyframe. Output: `<name>.chNN_<title>[.raw|.softsub|.hardsub].mp4`, auto-uniqued. Also arms `ctrl+w` / `ctrl+e` replay on the chosen chapter |
+| Cut button (bottom bar) | Opens the clickable **Cut / clip** menu (uosc): set/replay/reset fragment marks (hints show the current mark times), all fragment cuts, chapter cutting, full-video hardsub and subtitle export. Every item mirrors the keyboard binding above. |
 
 Hardsub modes (`ctrl+c`, `ctrl+shift+h`, chapter Hardsub) burn both kinds of
 subtitle track: text-based subs (ASS/SSA/SRT/...) are rendered with libass,
