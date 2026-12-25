@@ -127,6 +127,71 @@ local function unique_output_path(dir, stem, ext)
     end
 end
 
+-- Silent progress: ffmpeg writes -progress updates to a file; a timer
+-- polls it and draws the percentage top-right (ASS alignment).
+local convert_jobs = {}
+local convert_timer = nil
+
+local function read_convert_progress(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local text = f:read("*a")
+    f:close()
+    if not text then return nil end
+    local last_us = nil
+    for us in text:gmatch("out_time_us=(%d+)") do last_us = tonumber(us) end
+    if last_us == nil then
+        for us in text:gmatch("out_time_ms=(%d+)") do last_us = tonumber(us) end
+    end
+    return last_us
+end
+
+local function draw_convert_progress()
+    if #convert_jobs == 0 then return end
+    local ass_start = mp.get_property_osd("osd-ass-cc/0")
+    local ass = ass_start .. "{\\an9\\b1}"
+    for i, job in ipairs(convert_jobs) do
+        local pct = ""
+        if job.duration and job.duration > 0 and job.us then
+            local p = math.floor(job.us / (job.duration * 1000000) * 100 + 0.5)
+            if p > 100 then p = 100 end
+            pct = " " .. p .. "%"
+        end
+        ass = ass .. job.label .. ":" .. pct
+        if i < #convert_jobs then ass = ass .. "\\N" end
+    end
+    mp.osd_message(ass, 1)
+end
+
+local function poll_convert_jobs()
+    for i = #convert_jobs, 1, -1 do
+        local job = convert_jobs[i]
+        local us = read_convert_progress(job.progress_path)
+        if us and us ~= job.us then
+            job.us = us
+            job.stall = 0
+        else
+            job.stall = job.stall + 1
+        end
+        if job.stall > 60 then -- ~30s without progress: stop drawing
+            table.remove(convert_jobs, i)
+            os.remove(job.progress_path)
+            mp.osd_message(job.label .. " stalled (see console log)", 4)
+        end
+    end
+    draw_convert_progress()
+    if #convert_jobs == 0 and convert_timer then convert_timer:kill() end
+end
+
+local function forget_convert_job(progress_path)
+    for i = #convert_jobs, 1, -1 do
+        if convert_jobs[i].progress_path == progress_path then
+            table.remove(convert_jobs, i)
+        end
+    end
+    if #convert_jobs == 0 and convert_timer then convert_timer:kill() end
+end
+
 local function run_preset(preset)
     local src = mp.get_property("path")
     if not src or src == "" then
@@ -142,12 +207,25 @@ local function run_preset(preset)
     local stem = filename:match("^(.*)%.[^%.]+$") or filename
     local out_path, out_name = unique_output_path(dir, stem, preset.ext)
 
-    local ffmpeg_args = { "ffmpeg", "-hide_banner", "-loglevel", "error", "-n" }
+    local progress_path = out_path .. ".progress"
+
+    local ffmpeg_args = { "ffmpeg", "-hide_banner", "-loglevel", "error", "-progress", progress_path, "-nostats", "-n" }
     for _, a in ipairs(preset.args(src, out_path)) do
         ffmpeg_args[#ffmpeg_args + 1] = a
     end
 
-    mp.osd_message("Converting " .. preset.title .. " (" .. out_name .. ")...", 3)
+    convert_jobs[#convert_jobs + 1] = {
+        label = preset.title,
+        progress_path = progress_path,
+        duration = mp.get_property_number("duration"),
+        stall = 0,
+    }
+    if not convert_timer then
+        convert_timer = mp.add_periodic_timer(0.5, poll_convert_jobs)
+    end
+    convert_timer:resume()
+
+    mp.osd_message("Converting " .. preset.title .. " (" .. out_name .. ")...", 2)
     msg.info("Running: " .. table.concat(ffmpeg_args, " "))
 
     mp.command_native_async({
@@ -157,10 +235,15 @@ local function run_preset(preset)
         capture_stdout = true,
         capture_stderr = true,
     }, function(success, result, err)
+        forget_convert_job(progress_path)
+        os.remove(progress_path)
         if success and result and result.status == 0 then
             mp.osd_message("Converted: " .. out_name, 4)
             msg.info("Saved: " .. out_path)
         else
+            -- Remove the partial output so it cannot be mistaken for a
+            -- finished conversion.
+            os.remove(out_path)
             local reason = err or (result and result.stderr) or ("exit " .. tostring(result and result.status))
             msg.error("Conversion failed for " .. out_name .. ": " .. tostring(reason))
             mp.osd_message("Conversion failed (see console)", 4)

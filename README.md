@@ -151,6 +151,13 @@ become a text track), so softsub cuts refuse them with a pointer to use
 Hardsub instead. "Extract ALL" copies image tracks out as `.sup`/`.sub`
 files. External `.sup`/`.idx` files next to the video are auto-detected too.
 
+All re-encode jobs in sub-cut.lua and convert.lua run silently in the
+background (no console window) and show a live percentage in the top-right
+corner of the screen. sub-cut encodes write to a `.part` file that is only
+renamed to the final name once ffmpeg finishes cleanly, so a leftover
+`.part` always means "incomplete" (mpv was closed mid-encode, or it
+stalled and was cleaned up after ~30s without progress).
+
 ### chapters.lua
 
 Open with `Alt+c` — a popup menu for the current file's chapters. Works for

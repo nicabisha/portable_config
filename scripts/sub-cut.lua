@@ -289,6 +289,124 @@ function insert_args_after(args, anchor, new_args)
     end
 end
 
+------------------------------
+-- Silent encode progress (no console window)
+------------------------------
+-- Re-encode jobs run detached (no terminal) and report progress through
+-- an ffmpeg -progress file. A periodic timer polls it and draws the
+-- percentage top-right (ASS alignment). Output is written to
+-- "<final>.part" and renamed only after ffmpeg reports progress=end
+-- with a stable file size, so a leftover .part always means the encode
+-- never verified as complete (mpv closed, stall, crash).
+local encode_jobs = {}
+local encode_timer = nil
+
+local function container_format_for_ext(ext)
+    local map = { mp4 = "mp4", m4v = "mp4", mkv = "matroska", mov = "mov", avi = "avi", webm = "webm" }
+    return map[(ext or ""):lower():gsub("^%.", "")]
+end
+
+local function read_encode_progress(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local text = f:read("*a")
+    f:close()
+    if not text then return nil end
+    -- ffmpeg appends one block per update: only the last sample counts.
+    local last_us = nil
+    for us in text:gmatch("out_time_us=(%d+)") do last_us = tonumber(us) end
+    if last_us == nil then
+        for us in text:gmatch("out_time_ms=(%d+)") do last_us = tonumber(us) end
+    end
+    local finished = text:find("\nprogress=end") ~= nil or text:match("^progress=end") ~= nil
+    return { us = last_us, finished = finished }
+end
+
+local function draw_encode_progress()
+    if #encode_jobs == 0 then return end
+    local ass_start = mp.get_property_osd("osd-ass-cc/0")
+    local ass = ass_start .. "{\\an9\\b1}"
+    for i, job in ipairs(encode_jobs) do
+        local pct = ""
+        if job.duration and job.duration > 0 and job.us then
+            local p = math.floor(job.us / (job.duration * 1000000) * 100 + 0.5)
+            if p > 100 then p = 100 end
+            pct = " " .. p .. "%"
+        end
+        ass = ass .. job.label .. ":" .. pct
+        if i < #encode_jobs then ass = ass .. "\\N" end
+    end
+    mp.osd_message(ass, 1)
+end
+
+local function poll_encode_jobs()
+    for i = #encode_jobs, 1, -1 do
+        local job = encode_jobs[i]
+        local prog = read_encode_progress(job.progress_path)
+        if prog and prog.us and prog.us ~= job.us then
+            job.us = prog.us
+            job.stall = 0
+        elseif not (prog and prog.finished) then
+            job.stall = job.stall + 1
+        end
+
+        if prog and prog.finished then
+            -- progress=end lands just before the muxer closes; rename
+            -- once the output size is stable across two polls.
+            local info = job.part_path and utils.file_info(job.part_path)
+            local size = info and info.size or nil
+            if size ~= nil and size == job.last_size then
+                job.stable = job.stable + 1
+            else
+                job.stable = 0
+                job.last_size = size
+            end
+            if job.stable >= 1 then
+                os.remove(job.progress_path)
+                if job.part_path then os.rename(job.part_path, job.final_path) end
+                table.remove(encode_jobs, i)
+                mp.osd_message(job.label .. " done: " .. job.final_name, 4)
+            end
+        elseif job.stall > 60 then -- ~30s without any progress
+            os.remove(job.progress_path)
+            if job.part_path then os.remove(job.part_path) end
+            table.remove(encode_jobs, i)
+            mp.osd_message(job.label .. " failed (stalled): " .. job.final_name, 5)
+        end
+    end
+    draw_encode_progress()
+    if #encode_jobs == 0 and encode_timer then encode_timer:kill() end
+end
+
+-- Decide output/progress paths for an encode. Does not start tracking;
+-- call register_encode() right before launching ffmpeg (after every
+-- validation that might abort the cut).
+local function encode_paths(final_path, force_ext)
+    local ext = force_ext or final_path:match("%.([^.]+)$")
+    local fmt = container_format_for_ext(ext)
+    local part_path = fmt and (final_path .. ".part") or nil
+    return {
+        final_path = final_path,
+        final_name = final_path:match("[^/\\]+$") or final_path,
+        part_path = part_path,
+        out_path = part_path or final_path,
+        format = fmt,
+        progress_path = final_path .. ".progress",
+    }
+end
+
+local function register_encode(label, paths, duration)
+    paths.label = label
+    paths.duration = duration
+    paths.stall = 0
+    paths.stable = 0
+    encode_jobs[#encode_jobs + 1] = paths
+    if not encode_timer then
+        encode_timer = mp.add_periodic_timer(0.5, poll_encode_jobs)
+    end
+    encode_timer:resume()
+end
+
 function cut_audio_fragment()
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
@@ -466,10 +584,11 @@ function cut_video_fragment_with_subtitles()
         local is_hdr = (primaries and string.match(primaries, "bt2020"))
         local pix_fmt = is_hdr and "p010le" or "yuv420p"
 
+        local enc = encode_paths(filename, original_ext)
+
         local args = {
-            "cmd", "/c", "start", "cmd", "/c", 
             ffmpeg_path, "-y",
-            "-hide_banner", "-v", "warning", "-stats",
+            "-hide_banner", "-loglevel", "error", "-progress", enc.progress_path, "-nostats",
             "-ss", tostring(start_timestamp),
             "-i", video_path,
             "-t", tostring(t),
@@ -505,8 +624,13 @@ function cut_video_fragment_with_subtitles()
         table.insert(args, "-af")
         table.insert(args, af)
         table.insert(args, "-copyts")
-        table.insert(args, filename)
+        if enc.format then
+            table.insert(args, "-f")
+            table.insert(args, enc.format)
+        end
+        table.insert(args, enc.out_path)
 
+        register_encode("Hardsub cut", enc, t)
         utils.subprocess_detached({ args = args, cancellable = false })
     end
 end
@@ -756,10 +880,11 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
     local is_hdr = (primaries and string.match(primaries, "bt2020"))
     local pix_fmt = is_hdr and "p010le" or "yuv420p"
 
+    local enc = encode_paths(filename, "mp4")
+
     local args = {
-        "cmd", "/c", "start", "cmd", "/c",
         ffmpeg_path, "-y",
-        "-hide_banner", "-v", "warning", "-stats", 
+        "-hide_banner", "-loglevel", "error", "-progress", enc.progress_path, "-nostats",
         "-i", video_path,
         "-map", hs.map,
         "-map", "0:a:" .. ff_aid,
@@ -789,8 +914,13 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
         table.insert(args, "-vf")
         table.insert(args, hs.vf)
     end
-    table.insert(args, filename)
+    if enc.format then
+        table.insert(args, "-f")
+        table.insert(args, enc.format)
+    end
+    table.insert(args, enc.out_path)
 
+    register_encode("Full hardsub", enc, mp.get_property_number("duration"))
     utils.subprocess_detached({ args = args, cancellable = false })
 end
 
@@ -885,19 +1015,25 @@ function cut_video_fragment_raw()
             seconds_to_time_string(end_timestamp, true), ".raw", original_ext
         }
 
+        local enc = encode_paths(filename, original_ext)
+
         local args = {
-            "cmd", "/c", "start", "cmd", "/c", 
             ffmpeg_path, "-y",
-            "-hide_banner", "-v", "warning", "-stats",
+            "-hide_banner", "-loglevel", "error", "-progress", enc.progress_path, "-nostats",
             "-ss", tostring(start_timestamp),
             "-i", video_path,
             "-t", tostring(t),
             "-map", "0:v:0",
             "-map", "0:a:0",
             "-c", "copy", -- Bypasses encoding for an instant, perfect copy
-            filename      -- Removed -copyts so the video starts at 0:00
+            enc.out_path  -- Removed -copyts so the video starts at 0:00
         }
+        if enc.format then
+            table.insert(args, #args, "-f")
+            table.insert(args, #args, enc.format)
+        end
 
+        register_encode("Raw cut", enc, t)
         utils.subprocess_detached({ args = args, cancellable = false })
     end
 end
@@ -1009,10 +1145,11 @@ function cut_chapter_fragment(ch, mode)
         hard_spec = build_hardsub_spec(sub, video_path, ch.start_time, true)
     end
 
+    local enc = encode_paths(out_path, "mp4")
+
     local args = {
-        "cmd", "/c", "start", "cmd", "/c",
         ffmpeg_path, "-y",
-        "-hide_banner", "-v", "warning", "-stats",
+        "-hide_banner", "-loglevel", "error", "-progress", enc.progress_path, "-nostats",
         "-ss", string.format("%.3f", ch.start_time),
         "-i", video_path,
         "-t", string.format("%.3f", t),
@@ -1092,11 +1229,9 @@ function cut_chapter_fragment(ch, mode)
                 table.insert(args, "mov_text")
             else
                 -- external file as second input, seeked to the chapter start
-                -- (inserted right after "-i", video_path, which sits at #15)
-                table.insert(args, 16, sub.external_filename)
-                table.insert(args, 16, "-i")
-                table.insert(args, 16, string.format("%.3f", ch.start_time))
-                table.insert(args, 16, "-ss")
+                insert_args_after(args, video_path, {
+                    "-ss", string.format("%.3f", ch.start_time), "-i", sub.external_filename,
+                })
                 table.insert(args, "-map")
                 table.insert(args, "1:0")
                 table.insert(args, "-c:s")
@@ -1108,9 +1243,14 @@ function cut_chapter_fragment(ch, mode)
         table.insert(args, "+faststart")
     end
 
-    table.insert(args, out_path)
+    if enc.format then
+        table.insert(args, "-f")
+        table.insert(args, enc.format)
+    end
+    table.insert(args, enc.out_path)
 
-    mp.osd_message("Cutting chapter " .. ch.index .. " (" .. mode .. ")...", 3)
+    register_encode("Chapter " .. ch.index .. " cut", enc, t)
+    mp.osd_message("Cutting chapter " .. ch.index .. " (" .. mode .. ")...", 2)
     utils.subprocess_detached({ args = args, cancellable = false })
 end
 
