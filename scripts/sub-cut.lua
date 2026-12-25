@@ -355,11 +355,31 @@ end
 -- export. The menu opens on the track picked last time (or the
 -- currently displayed subtitle), so ENTER twice is enough in the
 -- common case.
-function pick_subtitle_for_export(allow_image, on_pick)
+function pick_subtitle_for_export(allow_image, on_pick, allow_all)
     local subs = build_sub_track_list()
     local options = {}
     local default_cursor = 1
     local wanted = (active_sub_stream and active_sub_stream.index) or mp.get_property_number("sid")
+
+    -- Softsub only: an "All embedded tracks" entry, when there are at
+    -- least two embedded tracks the picker may offer. It passes a
+    -- sentinel {all=true, tracks={...}} to on_pick instead of one track.
+    local eligible_embedded = {}
+    for _, sub in ipairs(subs) do
+        if not sub.is_external and (allow_image or not is_image_sub(sub)) then
+            eligible_embedded[#eligible_embedded + 1] = sub
+        end
+    end
+    if allow_all and #eligible_embedded >= 2 then
+        options[#options + 1] = {
+            label = string.format("All embedded subtitle tracks (%d)", #eligible_embedded),
+            action = function()
+                active_sub_stream = { all = true, index = -2 }
+                on_pick({ all = true, index = -2, tracks = eligible_embedded })
+            end,
+        }
+        default_cursor = 2 -- first real track, keeping ENTER-ENTER quick
+    end
 
     for _, sub in ipairs(subs) do
         if allow_image or not is_image_sub(sub) then
@@ -618,7 +638,7 @@ function cut_video_fragment(preset_sub)
         -- untouched; MP4/MOV muxers cannot hold bitmap subs.
         -- The choice is passed back in on retry.
         if not preset_sub then
-            pick_subtitle_for_export(original_ext == ".mkv", function(chosen) cut_video_fragment(chosen) end)
+            pick_subtitle_for_export(original_ext == ".mkv", function(chosen) cut_video_fragment(chosen) end, true)
             return
         end
         active_sub_stream = preset_sub
@@ -659,14 +679,21 @@ function cut_video_fragment(preset_sub)
                 "-t", tostring(t),
                 "-map", "0:v:0",
                 "-map", "0:a:0",
-                "-map", "0:" .. active_sub_stream.ff_index,
                 "-af", "afade=t=in:st=0:d=" .. d .. ",afade=t=out:st=" .. (t - d) .. ":d=" .. d,
                 "-c:v", "copy",
                 "-c:a", "aac",
                 "-ac", "2",
-                "-c:s", sub_codec, 
+                "-c:s", sub_codec,
                 filename
             }
+            -- Single chosen track, or every eligible embedded track
+            -- when the picker's "All" entry was chosen. Maps are
+            -- inserted just before the output filename.
+            local tracks = preset_sub.all and preset_sub.tracks or { preset_sub }
+            for _, tr in ipairs(tracks) do
+                table.insert(args, #args, "-map")
+                table.insert(args, #args, "0:" .. tr.ff_index)
+            end
         else
             args = {
                 ffmpeg_path, "-y",
@@ -1348,7 +1375,7 @@ function cut_chapter_fragment(ch, mode, preset_sub)
             if not preset_sub then
                 -- MKV output can carry image tracks over untouched;
                 -- MP4/MOV cannot (picker hides them there).
-                pick_subtitle_for_export(out_ext == ".mkv", function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
+                pick_subtitle_for_export(out_ext == ".mkv", function(chosen) cut_chapter_fragment(ch, mode, chosen) end, true)
                 return
             end
             local sub = preset_sub
@@ -1358,8 +1385,11 @@ function cut_chapter_fragment(ch, mode, preset_sub)
             end
             local sub_codec = softsub_codec(sub, out_ext)
             if not sub.is_external then
-                table.insert(args, "-map")
-                table.insert(args, "0:" .. sub.ff_index)
+                local tracks = sub.all and sub.tracks or { sub }
+                for _, tr in ipairs(tracks) do
+                    table.insert(args, "-map")
+                    table.insert(args, "0:" .. tr.ff_index)
+                end
                 table.insert(args, "-c:s")
                 table.insert(args, sub_codec)
             else
