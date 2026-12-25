@@ -54,6 +54,16 @@ local function softsub_codec_for_container(ext)
     return "srt"
 end
 
+-- Codec to use for the chosen softsub track: MKV output carries the
+-- track over untouched (stream copy) whatever its type -- ASS styling,
+-- SRT, WebVTT and bitmap tracks alike. MP4/MOV output must convert
+-- text to mov_text and cannot carry image tracks at all (the callers'
+-- guards reject those before reaching here).
+local function softsub_codec(sub, ext)
+    if ext == ".mkv" then return "copy" end
+    return softsub_codec_for_container(ext)
+end
+
 ------- Script Options -------
 mpv_path = [[mpv]]
 ffmpeg_path = [[ffmpeg]]
@@ -638,9 +648,7 @@ function cut_video_fragment(preset_sub)
             seconds_to_time_string(end_timestamp, true), original_ext
         }
 
-        -- Image tracks (MKV only, per the guard above) transfer
-        -- untouched via stream copy; text tracks convert as before.
-        local sub_codec = is_image_sub(preset_sub) and "copy" or softsub_codec_for_container(original_ext)
+        local sub_codec = softsub_codec(preset_sub, original_ext)
         local args = {}
 
         if sub_source == "embedded" then
@@ -1348,7 +1356,7 @@ function cut_chapter_fragment(ch, mode, preset_sub)
                 mp.osd_message("Error: Image-based subtitles cannot be muxed into MP4/MOV. Use Hardsub mode instead.", 4)
                 return
             end
-            local sub_codec = is_image_sub(sub) and "copy" or softsub_codec_for_container(out_ext)
+            local sub_codec = softsub_codec(sub, out_ext)
             if not sub.is_external then
                 table.insert(args, "-map")
                 table.insert(args, "0:" .. sub.ff_index)
