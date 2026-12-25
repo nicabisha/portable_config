@@ -154,9 +154,11 @@ and image-based subs (PGS `.sup`, DVD/VobSub, DVB, XSUB) are composited with
 ffmpeg's `overlay` filter. Subtitle cuts (`ctrl+x`, `ctrl+c`, chapter
 Softsub/Hardsub) ask which subtitle track to use at export time — the menu
 opens on the track you picked last time (or the one currently displayed),
-so no pre-selection step is needed. Image-based tracks cannot be softsubbed (bitmaps can't
-become a text track), so softsub cuts refuse them with a pointer to use
-Hardsub instead. "Extract ALL" copies image tracks out as `.sup`/`.sub`
+so no pre-selection step is needed. Softsub cuts are container-aware:
+for MKV output any track transfers as-is (image-based tracks are
+stream-copied untouched); for MP4/MOV output only text tracks can be
+muxed (`mov_text`), so image tracks are hidden in the picker and
+refused with a pointer to Hardsub. "Extract ALL" copies image tracks out as `.sup`/`.sub`
 files. External `.sup`/`.idx` files next to the video are auto-detected too.
 
 All re-encode jobs in sub-cut.lua and convert.lua run silently in the

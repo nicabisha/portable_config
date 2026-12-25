@@ -338,19 +338,21 @@ function sub_menu_label(sub)
     return label
 end
 
--- Ask which subtitle to use for an export. text_only=true (softsub cuts)
--- hides image-based tracks. on_pick(sub) runs with the chosen track;
--- ESC cancels the whole export. The menu opens on the track picked last
--- time (or the currently displayed subtitle), so ENTER twice is enough
--- in the common case.
-function pick_subtitle_for_export(text_only, on_pick)
+-- Ask which subtitle to use for an export. allow_image=false hides
+-- image-based tracks (used for softsub into MP4/MOV, whose muxers have
+-- no bitmap subtitle codec; MKV softsub allows them -- see below).
+-- on_pick(sub) runs with the chosen track; ESC cancels the whole
+-- export. The menu opens on the track picked last time (or the
+-- currently displayed subtitle), so ENTER twice is enough in the
+-- common case.
+function pick_subtitle_for_export(allow_image, on_pick)
     local subs = build_sub_track_list()
     local options = {}
     local default_cursor = 1
     local wanted = (active_sub_stream and active_sub_stream.index) or mp.get_property_number("sid")
 
     for _, sub in ipairs(subs) do
-        if not (text_only and is_image_sub(sub)) then
+        if allow_image or not is_image_sub(sub) then
             if sub.index == wanted then default_cursor = #options + 1 end
             options[#options + 1] = {
                 label = sub_menu_label(sub),
@@ -363,15 +365,15 @@ function pick_subtitle_for_export(text_only, on_pick)
     end
 
     if #options == 0 then
-        if text_only then
-            mp.osd_message("No text subtitle tracks found in this file", 3)
-        else
+        if allow_image then
             mp.osd_message("No subtitle tracks found in this file", 3)
+        else
+            mp.osd_message("No text subtitle tracks found in this file", 3)
         end
         return
     end
 
-    open_subcut_menu(text_only and "Which subtitle? (softsub)" or "Which subtitle?", options, default_cursor)
+    open_subcut_menu(allow_image and "Which subtitle?" or "Which subtitle? (softsub)", options, default_cursor)
 end
 
 -- Build everything needed to burn `sub` into an encode:
@@ -601,19 +603,21 @@ function cut_video_fragment(preset_sub)
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
         
-        -- Ask which subtitle to use (the picker only offers text tracks
-        -- for softsub); the choice is passed back in on retry.
+        -- Ask which subtitle to use. Image-based tracks are only
+        -- offered for MKV output, where they stream-copy across
+        -- untouched; MP4/MOV muxers cannot hold bitmap subs.
+        -- The choice is passed back in on retry.
         if not preset_sub then
-            pick_subtitle_for_export(true, function(chosen) cut_video_fragment(chosen) end)
+            pick_subtitle_for_export(original_ext == ".mkv", function(chosen) cut_video_fragment(chosen) end)
             return
         end
         active_sub_stream = preset_sub
 
-        -- Image-based subs (PGS/DVD/DVB) are bitmaps: they cannot be
-        -- converted to a text track for softsubbing. Burn them instead.
-        -- (The picker already hides them; this is a safety net.)
-        if is_image_sub(preset_sub) then
-            mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub (Ctrl+C).", 4)
+        -- Safety net (the picker already hides them for MP4/MOV):
+        -- bitmap subs cannot be muxed into MP4/MOV softsub. Burn them
+        -- instead, or use an MKV source where they copy across as-is.
+        if is_image_sub(preset_sub) and original_ext ~= ".mkv" then
+            mp.osd_message("Error: Image-based subtitles cannot be muxed into MP4/MOV. Use Hardsub (Ctrl+C) instead.", 4)
             return
         end
 
@@ -634,7 +638,9 @@ function cut_video_fragment(preset_sub)
             seconds_to_time_string(end_timestamp, true), original_ext
         }
 
-        local sub_codec = softsub_codec_for_container(original_ext)
+        -- Image tracks (MKV only, per the guard above) transfer
+        -- untouched via stream copy; text tracks convert as before.
+        local sub_codec = is_image_sub(preset_sub) and "copy" or softsub_codec_for_container(original_ext)
         local args = {}
 
         if sub_source == "embedded" then
@@ -693,7 +699,7 @@ function cut_video_fragment_with_subtitles(preset_sub)
 
         -- Ask which subtitle to use; the choice is passed back on retry.
         if not preset_sub then
-            pick_subtitle_for_export(false, function(chosen) cut_video_fragment_with_subtitles(chosen) end)
+            pick_subtitle_for_export(true, function(chosen) cut_video_fragment_with_subtitles(chosen) end)
             return
         end
         local sub = preset_sub
@@ -1254,7 +1260,7 @@ function cut_chapter_fragment(ch, mode, preset_sub)
     if mode == "hard" then
         -- Ask which subtitle to burn; the choice is passed back on retry.
         if not preset_sub then
-            pick_subtitle_for_export(false, function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
+            pick_subtitle_for_export(true, function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
             return
         end
         hard_spec = build_hardsub_spec(preset_sub, video_path, ch.start_time, true)
@@ -1332,15 +1338,17 @@ function cut_chapter_fragment(ch, mode, preset_sub)
             -- (Runs mid-args-build, but retrying from scratch is safe:
             -- nothing has been written yet on this attempt.)
             if not preset_sub then
-                pick_subtitle_for_export(true, function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
+                -- MKV output can carry image tracks over untouched;
+                -- MP4/MOV cannot (picker hides them there).
+                pick_subtitle_for_export(out_ext == ".mkv", function(chosen) cut_chapter_fragment(ch, mode, chosen) end)
                 return
             end
             local sub = preset_sub
-            if is_image_sub(sub) then
-                mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub mode instead.", 4)
+            if is_image_sub(sub) and out_ext ~= ".mkv" then
+                mp.osd_message("Error: Image-based subtitles cannot be muxed into MP4/MOV. Use Hardsub mode instead.", 4)
                 return
             end
-            local sub_codec = softsub_codec_for_container(out_ext)
+            local sub_codec = is_image_sub(sub) and "copy" or softsub_codec_for_container(out_ext)
             if not sub.is_external then
                 table.insert(args, "-map")
                 table.insert(args, "0:" .. sub.ff_index)
