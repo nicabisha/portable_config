@@ -52,6 +52,11 @@ needs 0.39.0+).
   Screenshots of streams (URLs, where the video has no folder) fall back to
   `portable_config/screenshots/`
 - GIFs loop forever; other files loop only on demand (`l`)
+- The Convert menu has size-capped MP4 presets for uploads: **Discord
+  (max 20 MB)** and **4chan (max 4 MB)**. They derive a bitrate budget from
+  the cap and the file's duration (downscaling at very tight budgets),
+  verify the output size afterwards, and retry at a lower bitrate if the
+  encode overshoots. Completion shows the final file size.
 
 ### Streams (yt-dlp)
 - Stream quality is capped at 1080p: this setup was tuned on a laptop with a

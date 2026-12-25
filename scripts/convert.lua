@@ -1,6 +1,32 @@
 local utils = require 'mp.utils'
 local msg = require 'mp.msg'
 
+-- Args builder for the size-capped presets. `plan` (computed in
+-- run_preset from the file duration and the byte cap) carries:
+--   video_kbps, audio_kbps, has_audio, vf (optional scale/fps filter)
+local function capped_mp4_args(src, out, plan)
+    local a = { "-i", src, "-map", "0:v:0" }
+    if plan.has_audio then
+        a[#a + 1] = "-map"
+        a[#a + 1] = "0:a:0"
+    end
+    if plan.vf then
+        a[#a + 1] = "-vf"
+        a[#a + 1] = plan.vf
+    end
+    local function add(...)
+        for _, v in ipairs({ ... }) do a[#a + 1] = v end
+    end
+    add("-c:v", "libx264", "-preset", "medium",
+        "-b:v", plan.video_kbps .. "k",
+        "-maxrate", plan.video_kbps .. "k",
+        "-bufsize", (plan.video_kbps * 2) .. "k",
+        "-pix_fmt", "yuv420p")
+    if plan.has_audio then add("-c:a", "aac", "-b:a", plan.audio_kbps .. "k") end
+    add("-movflags", "+faststart", out)
+    return a
+end
+
 local GROUPS = {
     {
         header = "Remux (instant, lossless)",
@@ -56,6 +82,24 @@ local GROUPS = {
                         out,
                     }
                 end,
+            },
+            {
+                -- Size-capped uploads: bitrate budget derived from the
+                -- cap and duration (see capped_plan in run_preset).
+                id = "mp4_discord",
+                title = "to MP4 (Discord, max 20 MB)",
+                hint = "size-capped",
+                ext = "mp4",
+                cap_mib = 20,
+                args = capped_mp4_args,
+            },
+            {
+                id = "mp4_4chan",
+                title = "to MP4 (4chan, max 4 MB)",
+                hint = "size-capped",
+                ext = "mp4",
+                cap_mib = 4,
+                args = capped_mp4_args,
             },
             {
                 id = "gif",
@@ -192,6 +236,32 @@ local function forget_convert_job(progress_path)
     if #convert_jobs == 0 and convert_timer then convert_timer:kill() end
 end
 
+-- Bitrate budget for a size-capped preset: aim ~5% under the cap so
+-- x264's rate-control overshoot and container overhead stay inside it.
+-- Very tight budgets also downscale (and at the extreme, drop to
+-- 15fps): 360p15 is watchable where 1080p at the same bitrate is mush.
+local function capped_plan(cap_mib, duration, has_audio)
+    local budget = cap_mib * 1024 * 1024 * 0.95
+    local total_kbps = budget * 8 / duration / 1000
+    local audio_kbps = 0
+    if has_audio then
+        if total_kbps >= 800 then audio_kbps = 128
+        elseif total_kbps >= 300 then audio_kbps = 96
+        else audio_kbps = 64 end
+    end
+    local video_kbps = math.floor(total_kbps * 0.97 - audio_kbps)
+    if video_kbps < 50 then video_kbps = 50 end
+    local vf = nil
+    if video_kbps < 600 then
+        vf = "fps=15,scale=-2:'min(360,ih)':flags=lanczos"
+    elseif video_kbps < 1200 then
+        vf = "scale=-2:'min(480,ih)':flags=lanczos"
+    elseif video_kbps < 2500 then
+        vf = "scale=-2:'min(720,ih)':flags=lanczos"
+    end
+    return { budget = budget, video_kbps = video_kbps, audio_kbps = audio_kbps, has_audio = has_audio, vf = vf }
+end
+
 local function run_preset(preset)
     local src = mp.get_property("path")
     if not src or src == "" then
@@ -209,46 +279,91 @@ local function run_preset(preset)
 
     local progress_path = out_path .. ".progress"
 
-    local ffmpeg_args = { "ffmpeg", "-hide_banner", "-loglevel", "error", "-progress", progress_path, "-nostats", "-n" }
-    for _, a in ipairs(preset.args(src, out_path)) do
-        ffmpeg_args[#ffmpeg_args + 1] = a
-    end
-
-    convert_jobs[#convert_jobs + 1] = {
-        label = preset.title,
-        progress_path = progress_path,
-        duration = mp.get_property_number("duration"),
-        stall = 0,
-    }
-    if not convert_timer then
-        convert_timer = mp.add_periodic_timer(0.5, poll_convert_jobs)
-    end
-    convert_timer:resume()
-
-    mp.osd_message("Converting " .. preset.title .. " (" .. out_name .. ")...", 2)
-    msg.info("Running: " .. table.concat(ffmpeg_args, " "))
-
-    mp.command_native_async({
-        name = "subprocess",
-        args = ffmpeg_args,
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-    }, function(success, result, err)
-        forget_convert_job(progress_path)
-        os.remove(progress_path)
-        if success and result and result.status == 0 then
-            mp.osd_message("Converted: " .. out_name, 4)
-            msg.info("Saved: " .. out_path)
-        else
-            -- Remove the partial output so it cannot be mistaken for a
-            -- finished conversion.
-            os.remove(out_path)
-            local reason = err or (result and result.stderr) or ("exit " .. tostring(result and result.status))
-            msg.error("Conversion failed for " .. out_name .. ": " .. tostring(reason))
-            mp.osd_message("Conversion failed (see console)", 4)
+    -- Size-capped presets plan a bitrate budget up front; if the result
+    -- still overshoots the cap, it retries with a proportionally lower
+    -- video bitrate (up to 3 attempts).
+    local plan = nil
+    if preset.cap_mib then
+        local duration = mp.get_property_number("duration")
+        if not duration or duration <= 0 then
+            mp.osd_message("Convert: unknown duration, cannot size-cap", 3)
+            return
         end
-    end)
+        local has_audio = false
+        local tc = mp.get_property_number("track-list/count") or 0
+        for i = 0, tc - 1 do
+            if mp.get_property(string.format("track-list/%d/type", i)) == "audio" then
+                has_audio = true
+                break
+            end
+        end
+        plan = capped_plan(preset.cap_mib, duration, has_audio)
+        msg.info(string.format("Size cap %d MiB: video %dk, audio %dk, vf=%s",
+            preset.cap_mib, plan.video_kbps, plan.audio_kbps, tostring(plan.vf)))
+    end
+
+    local launch
+    launch = function(attempt)
+        local ffmpeg_args = { "ffmpeg", "-hide_banner", "-loglevel", "error", "-progress", progress_path, "-nostats", "-n" }
+        for _, a in ipairs(preset.args(src, out_path, plan)) do
+            ffmpeg_args[#ffmpeg_args + 1] = a
+        end
+
+        convert_jobs[#convert_jobs + 1] = {
+            label = preset.title,
+            progress_path = progress_path,
+            duration = mp.get_property_number("duration"),
+            stall = 0,
+        }
+        if not convert_timer then
+            convert_timer = mp.add_periodic_timer(0.5, poll_convert_jobs)
+        end
+        convert_timer:resume()
+
+        mp.osd_message("Converting " .. preset.title .. " (" .. out_name .. ")...", 2)
+        msg.info("Running: " .. table.concat(ffmpeg_args, " "))
+
+        mp.command_native_async({
+            name = "subprocess",
+            args = ffmpeg_args,
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+        }, function(success, result, err)
+            forget_convert_job(progress_path)
+            os.remove(progress_path)
+            if success and result and result.status == 0 then
+                if preset.cap_mib then
+                    local info = utils.file_info(out_path)
+                    local size = info and info.size
+                    local limit = preset.cap_mib * 1024 * 1024
+                    if size and size > limit and attempt < 3 then
+                        local factor = (plan.budget / size) * 0.97
+                        plan.video_kbps = math.max(50, math.floor(plan.video_kbps * factor))
+                        os.remove(out_path)
+                        mp.osd_message(string.format("%s came to %.1f MB, retrying smaller...", preset.title, size / 1048576), 3)
+                        msg.info(string.format("Over cap (%.1f MiB > %d MiB); retrying at %dk video", size / 1048576, preset.cap_mib, plan.video_kbps))
+                        launch(attempt + 1)
+                        return
+                    end
+                    local size_txt = size and string.format(" (%.1f MB)", size / 1048576) or ""
+                    local over = (size and size > limit) and " - still over the cap!" or ""
+                    mp.osd_message("Converted: " .. out_name .. size_txt .. over, 4)
+                else
+                    mp.osd_message("Converted: " .. out_name, 4)
+                end
+                msg.info("Saved: " .. out_path)
+            else
+                -- Remove the partial output so it cannot be mistaken for a
+                -- finished conversion.
+                os.remove(out_path)
+                local reason = err or (result and result.stderr) or ("exit " .. tostring(result and result.status))
+                msg.error("Conversion failed for " .. out_name .. ": " .. tostring(reason))
+                mp.osd_message("Conversion failed (see console)", 4)
+            end
+        end)
+    end
+    launch(1)
 end
 
 local function open_convert_menu()
