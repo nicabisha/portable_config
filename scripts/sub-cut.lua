@@ -29,7 +29,7 @@ end
 ------- Script Options -------
 mpv_path = [[mpv]]
 ffmpeg_path = [[ffmpeg]]
-srt_file_extensions = {".srt", ".en.srt", ".eng.srt", ".ass", ".vtt"}
+srt_file_extensions = {".srt", ".en.srt", ".eng.srt", ".ass", ".vtt", ".sup", ".idx"}
 video_encoding_preset = [[ultrafast]]
 last_n_seconds_to_replay = 2.25
 youtube_title = true
@@ -182,6 +182,113 @@ function escape_ffmpeg_path(path)
     return path
 end
 
+------------------------------
+-- Subtitle classification / hardsub specs
+------------------------------
+-- Text-based subs (ass/ssa/srt/...) are rendered by libass via the
+-- `subtitles` filter. Image-based subs (PGS, DVD/VobSub, DVB, XSUB) are
+-- already bitmaps: libass cannot read them, but they can be composited
+-- onto the video with the `overlay` filter as a second video stream.
+local IMAGE_SUB_CODECS = {
+    pgssub = true, hdmv_pgs_subtitle = true,
+    dvd_subtitle = true, vobsub = true,
+    dvb_subtitle = true, xsub = true,
+}
+
+function subtitle_codec_from_path(path)
+    if not path then return "unknown" end
+    local ext = (path:lower():match("%.([^.]+)$") or "")
+    if ext == "sup" then return "pgssub" end
+    if ext == "idx" then return "dvd_subtitle" end
+    if ext == "ass" or ext == "ssa" then return "ass" end
+    return "subrip"
+end
+
+function is_image_sub(sub)
+    if not sub then return false end
+    if sub.codec and sub.codec ~= "unknown" then
+        return IMAGE_SUB_CODECS[sub.codec] or false
+    end
+    if sub.is_external then
+        return IMAGE_SUB_CODECS[subtitle_codec_from_path(sub.external_filename)] or false
+    end
+    return false
+end
+
+-- The subtitle the cuts should use: the memorized track if one was picked
+-- with Ctrl+Shift+S, else an auto-detected external file next to the video.
+function resolve_remembered_sub()
+    if active_sub_stream then return active_sub_stream end
+    local f, path = get_active_subtitle_file()
+    if f then
+        f:close()
+        return { is_external = true, external_filename = path, codec = subtitle_codec_from_path(path) }
+    end
+    return nil
+end
+
+-- Build everything needed to burn `sub` into an encode:
+--   text:  spec.vf     -> pass as `-vf`
+--   image: spec.filter -> pass as `-filter_complex`, map spec.map ("[vout]")
+--          spec.extra_inputs -> extra `-ss ... -i ...` arguments to insert
+--                               right after the main input
+-- seek_seconds: when the encode is input-seeked (fragment/chapter cuts),
+-- an external image sub is seeked by the same amount to stay in sync.
+function build_hardsub_spec(sub, video_path, seek_seconds, shift_pts)
+    if not sub then return nil end
+
+    if is_image_sub(sub) then
+        local spec = { kind = "image", map = "[vout]" }
+        if sub.is_external then
+            if shift_pts then
+                spec.filter = "[0:v]setpts=PTS-STARTPTS[v0];[1:0]setpts=PTS-STARTPTS[s0];[v0][s0]overlay=0:0:format=rgb[vout]"
+            else
+                spec.filter = "[0:v][1:0]overlay=0:0:format=rgb[vout]"
+            end
+            spec.extra_inputs = {}
+            if seek_seconds then
+                table.insert(spec.extra_inputs, "-ss")
+                table.insert(spec.extra_inputs, string.format("%.3f", seek_seconds))
+            end
+            table.insert(spec.extra_inputs, "-i")
+            table.insert(spec.extra_inputs, sub.external_filename)
+        else
+            local sub_spec = sub.ff_index and ("0:" .. sub.ff_index) or ("0:s:" .. (sub.si or 0))
+            if shift_pts then
+                -- Both inputs get the same shift so overlay sync is kept
+                -- while output timestamps start at zero (input-seeked cuts
+                -- with -copyts would otherwise start at the seek point).
+                spec.filter = "[0:v]setpts=PTS-STARTPTS[v0];[" .. sub_spec .. "]setpts=PTS-STARTPTS[s0];[v0][s0]overlay=0:0:format=rgb[vout]"
+            else
+                spec.filter = "[0:v][" .. sub_spec .. "]overlay=0:0:format=rgb[vout]"
+            end
+        end
+        return spec
+    end
+
+    local vf
+    if sub.is_external then
+        vf = "subtitles=" .. escape_ffmpeg_path(sub.external_filename)
+    else
+        vf = "subtitles=" .. escape_ffmpeg_path(video_path) .. ":si=" .. (sub.si or 0)
+    end
+    vf = vf .. ":force_style=\'FontName=Arial,FontSize=22\'"
+    if shift_pts then vf = vf .. ",setpts=PTS-STARTPTS" end
+    return { kind = "text", vf = vf, map = "0:v:0" }
+end
+
+-- Insert extra input arguments right after `anchor` (the main input path),
+-- so they land before any output options.
+function insert_args_after(args, anchor, new_args)
+    if not new_args then return end
+    for i, v in ipairs(args) do
+        if v == anchor then
+            for j = #new_args, 1, -1 do table.insert(args, i + 1, new_args[j]) end
+            return
+        end
+    end
+end
+
 function cut_audio_fragment()
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
@@ -255,6 +362,13 @@ function cut_video_fragment()
             return
         end
 
+        -- Image-based subs (PGS/DVD/DVB) are bitmaps: they cannot be
+        -- converted to a text track for softsubbing. Burn them instead.
+        if is_image_sub(resolve_remembered_sub()) then
+            mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub (Ctrl+C).", 4)
+            return
+        end
+
         mp.osd_message("Encoding Softsub Video from " .. seconds_to_time_string(start_timestamp) .. " to " .. seconds_to_time_string(end_timestamp), 2)
         local d = 0.2
         local t = end_timestamp - start_timestamp
@@ -324,30 +438,12 @@ function cut_video_fragment_with_subtitles()
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
         
-        -- Smart Check: Embedded memory or External file
-        local sub_source = "none"
-        local ext_sub_path = nil
-        
-        if active_sub_stream then
-            if active_sub_stream.is_external then
-                sub_source = "external"
-                ext_sub_path = active_sub_stream.external_filename
-            else
-                sub_source = "embedded"
-            end
-        else
-            local f, path = get_active_subtitle_file()
-            if f then
-                ext_sub_path = path
-                sub_source = "external"
-                f:close()
-            end
-        end
-
-        if sub_source == "none" then
+        local sub = resolve_remembered_sub()
+        if not sub then
             mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
             return
         end
+        local hs = build_hardsub_spec(sub, video_path, start_timestamp, true)
 
         mp.osd_message("Encoding Hardsub Fragment from " .. seconds_to_time_string(start_timestamp) .. " to " .. seconds_to_time_string(end_timestamp), 2)
         local d = 0.2
@@ -360,12 +456,6 @@ function cut_video_fragment_with_subtitles()
         }
 
         local af = "afade=t=in:st=" .. start_timestamp .. ":d=" .. d .. ",afade=t=out:st=" .. (end_timestamp - d) .. ":d=" .. d .. ",asetpts=PTS-STARTPTS"
-        local vf = ""
-        if sub_source == "embedded" then
-            vf = "subtitles=" .. escape_ffmpeg_path(video_path) .. ":si=" .. active_sub_stream.si .. ":force_style=\'FontName=Arial,FontSize=22\',setpts=PTS-STARTPTS"
-        else
-            vf = "subtitles=" .. escape_ffmpeg_path(ext_sub_path) .. ":force_style=\'FontName=Arial,FontSize=22\',setpts=PTS-STARTPTS"
-        end
 
         -- Adaptive Mirror Detection
         local v_codec = mp.get_property("video-format")
@@ -383,13 +473,14 @@ function cut_video_fragment_with_subtitles()
             "-ss", tostring(start_timestamp),
             "-i", video_path,
             "-t", tostring(t),
-            "-map", "0:v:0",
+            "-map", hs.map,
             "-map", "0:a:0",
             "-c:v", out_codec, 
             "-pix_fmt", pix_fmt,
             "-preset", "p4",
             "-cq", "23"
         }
+        insert_args_after(args, video_path, hs.extra_inputs)
 
         if is_hdr then
             table.insert(args, "-color_primaries")
@@ -404,8 +495,13 @@ function cut_video_fragment_with_subtitles()
         table.insert(args, "aac")
         table.insert(args, "-ac")
         table.insert(args, "2")
-        table.insert(args, "-vf")
-        table.insert(args, vf)
+        if hs.kind == "image" then
+            table.insert(args, "-filter_complex")
+            table.insert(args, hs.filter)
+        else
+            table.insert(args, "-vf")
+            table.insert(args, hs.vf)
+        end
         table.insert(args, "-af")
         table.insert(args, af)
         table.insert(args, "-copyts")
@@ -520,12 +616,28 @@ function extract_all_to_folder(working_dir, video_path, video_filename, embedded
     end
 
     for _, sub in ipairs(embedded_subs) do
-        local ext = (sub.codec == "subrip" or sub.codec == "srt") and ".srt" or ".ass"
+        -- Image-based tracks are copied out as bitmap files (.sup/.sub);
+        -- they cannot be converted to a text format.
+        local ext
+        if sub.codec == "pgssub" or sub.codec == "hdmv_pgs_subtitle" then
+            ext = ".sup"
+        elseif sub.codec == "dvd_subtitle" or sub.codec == "vobsub" then
+            ext = ".sub"
+        elseif sub.codec == "subrip" or sub.codec == "srt" then
+            ext = ".srt"
+        else
+            ext = ".ass"
+        end
         local out_filename = table.concat({
             subs_folder, "/", video_filename, "_track", sub.index, "_", sub.lang, ext
         })
         
-        local args = { ffmpeg_path, "-y", "-i", video_path, "-map", "0:" .. sub.ff_index, out_filename }
+        local args = { ffmpeg_path, "-y", "-i", video_path, "-map", "0:" .. sub.ff_index }
+        if is_image_sub(sub) then
+            table.insert(args, "-c:s")
+            table.insert(args, "copy")
+        end
+        table.insert(args, out_filename)
         utils.subprocess_detached({ args = args, cancellable = false })
     end
     mp.osd_message("Extracted " .. #embedded_subs .. " track(s) to subfolder.", 3)
@@ -610,13 +722,11 @@ function extract_embedded_subtitles()
         table.insert(menu_options, {
             label = label_text,
             action = function()
-                if sub.codec == "pgssub" or sub.codec == "dvd_subtitle" then
-                    mp.osd_message("Error: Image subtitle (" .. sub.codec .. ") cannot be cut.", 4)
-                else
-                    active_sub_stream = sub
-                    active_sub_path = nil
-                    mp.osd_message("Track " .. sub.index .. " memorized for cuts!", 3)
-                end
+                -- Image-based tracks (PGS/DVD/DVB) can be memorized too:
+                -- hardsub cuts burn them via overlay (see build_hardsub_spec).
+                active_sub_stream = sub
+                active_sub_path = nil
+                mp.osd_message("Track " .. sub.index .. " memorized for cuts!", 3)
             end
         })
     end
@@ -628,15 +738,14 @@ end
 -- Full Video Hardsub Logic
 ------------------------------
 
-function encode_full_video_with_hardsub(working_dir, video_path, video_filename, sub_si)
-    mp.osd_message("Encoding Full Video with Hardsub (Stream " .. sub_si .. ")...", 3)
+function encode_full_video_with_hardsub(working_dir, video_path, video_filename, sub)
+    local hs = build_hardsub_spec(sub, video_path, nil, false)
+    mp.osd_message("Encoding Full Video with Hardsub (" .. (sub.codec or "subtitle") .. ")...", 3)
 
     local ff_aid = 0
     local filename = table.concat{
         working_dir, "/", video_filename, ".full_hardsub.mp4"
     }
-
-    local vf = "subtitles=" .. escape_ffmpeg_path(video_path) .. ":si=" .. sub_si .. ":force_style=\'FontName=Arial,FontSize=22\'"
 
     -- Adaptive Mirror Detection
     local v_codec = mp.get_property("video-format")
@@ -652,7 +761,7 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
         ffmpeg_path, "-y",
         "-hide_banner", "-v", "warning", "-stats", 
         "-i", video_path,
-        "-map", "0:v:0",
+        "-map", hs.map,
         "-map", "0:a:" .. ff_aid,
         "-c:v", out_codec, 
         "-pix_fmt", pix_fmt,
@@ -673,8 +782,13 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
     table.insert(args, "aac")
     table.insert(args, "-ac")
     table.insert(args, "2")
-    table.insert(args, "-vf")
-    table.insert(args, vf)
+    if hs.kind == "image" then
+        table.insert(args, "-filter_complex")
+        table.insert(args, hs.filter)
+    else
+        table.insert(args, "-vf")
+        table.insert(args, hs.vf)
+    end
     table.insert(args, filename)
 
     utils.subprocess_detached({ args = args, cancellable = false })
@@ -703,6 +817,7 @@ function menu_hardsub_full_video()
                 local lang = mp.get_property(string.format("track-list/%d/lang", i))
                 local title = mp.get_property(string.format("track-list/%d/title", i))
                 local codec = mp.get_property(string.format("track-list/%d/codec", i))
+                local ff_index = mp.get_property_number(string.format("track-list/%d/ff-index", i))
                 
                 if lang == nil or lang == "" then lang = "und" end
                 if title == nil then title = "" end
@@ -710,6 +825,7 @@ function menu_hardsub_full_video()
                 
                 table.insert(embedded_subs, {
                     index = i,
+                    ff_index = ff_index,
                     si = sub_si_counter,
                     lang = lang,
                     title = title,
@@ -737,11 +853,7 @@ function menu_hardsub_full_video()
         table.insert(menu_options, {
             label = label_text,
             action = function()
-                if sub.codec == "pgssub" or sub.codec == "dvd_subtitle" then
-                    mp.osd_message("Error: Unsupported image-based subtitle (" .. sub.codec .. "). Select an SRT track.", 4)
-                else
-                    encode_full_video_with_hardsub(working_dir, video_path, video_filename, sub.si)
-                end
+                encode_full_video_with_hardsub(working_dir, video_path, video_filename, sub)
             end
         })
     end
@@ -841,23 +953,8 @@ function unique_chapter_output(path)
     end
 end
 
--- Resolve the subtitle source the same way the fragment cuts do:
--- memorized track first, then auto-detected external file.
--- Returns "embedded" | "external" | "none" (plus the external path).
-function resolve_chapter_sub_source()
-    if active_sub_stream then
-        if active_sub_stream.is_external then
-            return "external", active_sub_stream.external_filename
-        end
-        return "embedded", nil
-    end
-    local f, path = get_active_subtitle_file()
-    if f then
-        f:close()
-        return "external", path
-    end
-    return "none", nil
-end
+-- Chapter cuts use the same remembered/auto-detected subtitle resolution
+-- as the fragment cuts (see resolve_remembered_sub).
 
 -- Cut a single chapter out of the file. Unlike the manual fragment cuts
 -- (which stream-copy the video and break on non-keyframe boundaries),
@@ -900,6 +997,18 @@ function cut_chapter_fragment(ch, mode)
     local is_hdr = (primaries and string.match(primaries, "bt2020"))
     local pix_fmt = is_hdr and "p010le" or "yuv420p"
 
+    -- Resolve the hardsub spec up front: image-based subs need the video
+    -- mapped from the overlay filter output instead of the raw stream.
+    local hard_spec = nil
+    if mode == "hard" then
+        local sub = resolve_remembered_sub()
+        if not sub then
+            mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
+            return
+        end
+        hard_spec = build_hardsub_spec(sub, video_path, ch.start_time, true)
+    end
+
     local args = {
         "cmd", "/c", "start", "cmd", "/c",
         ffmpeg_path, "-y",
@@ -907,23 +1016,13 @@ function cut_chapter_fragment(ch, mode)
         "-ss", string.format("%.3f", ch.start_time),
         "-i", video_path,
         "-t", string.format("%.3f", t),
-        "-map", "0:v:0",
+        "-map", hard_spec and hard_spec.map or "0:v:0",
         "-map", "0:a:0",
         "-map_chapters", "-1",
     }
+    if hard_spec then insert_args_after(args, video_path, hard_spec.extra_inputs) end
 
     if mode == "hard" then
-        local sub_source, ext_sub_path = resolve_chapter_sub_source()
-        if sub_source == "none" then
-            mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
-            return
-        end
-        local vf
-        if sub_source == "embedded" then
-            vf = "subtitles=" .. escape_ffmpeg_path(video_path) .. ":si=" .. active_sub_stream.si .. ":force_style=\'FontName=Arial,FontSize=22\',setpts=PTS-STARTPTS"
-        else
-            vf = "subtitles=" .. escape_ffmpeg_path(ext_sub_path) .. ":force_style=\'FontName=Arial,FontSize=22\',setpts=PTS-STARTPTS"
-        end
 
         -- Adaptive Mirror Detection (same as the manual hardsub cut)
         local v_codec = mp.get_property("video-format")
@@ -950,8 +1049,18 @@ function cut_chapter_fragment(ch, mode)
         table.insert(args, "aac")
         table.insert(args, "-ac")
         table.insert(args, "2")
-        table.insert(args, "-vf")
-        table.insert(args, vf)
+        if hard_spec.kind == "image" then
+            table.insert(args, "-filter_complex")
+            table.insert(args, hard_spec.filter)
+        else
+            table.insert(args, "-vf")
+            table.insert(args, hard_spec.vf)
+            -- Preserve the original timestamps: the subtitles filter
+            -- renders on the file's own timeline, and the setpts in the
+            -- filter then shifts everything to zero. Without -copyts the
+            -- burned text would be offset by the chapter start time.
+            table.insert(args, "-copyts")
+        end
     else
         table.insert(args, "-c:v")
         table.insert(args, "libx264")
@@ -967,20 +1076,24 @@ function cut_chapter_fragment(ch, mode)
         table.insert(args, "2")
 
         if mode == "soft" then
-            local sub_source, ext_sub_path = resolve_chapter_sub_source()
-            if sub_source == "none" then
+            local sub = resolve_remembered_sub()
+            if not sub then
                 mp.osd_message("Error: No active subtitle found. Press Ctrl+Shift+S first.", 3)
                 return
             end
-            if sub_source == "embedded" then
+            if is_image_sub(sub) then
+                mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub mode instead.", 4)
+                return
+            end
+            if not sub.is_external then
                 table.insert(args, "-map")
-                table.insert(args, "0:" .. active_sub_stream.ff_index)
+                table.insert(args, "0:" .. sub.ff_index)
                 table.insert(args, "-c:s")
                 table.insert(args, "mov_text")
             else
                 -- external file as second input, seeked to the chapter start
                 -- (inserted right after "-i", video_path, which sits at #15)
-                table.insert(args, 16, ext_sub_path)
+                table.insert(args, 16, sub.external_filename)
                 table.insert(args, 16, "-i")
                 table.insert(args, 16, string.format("%.3f", ch.start_time))
                 table.insert(args, 16, "-ss")
