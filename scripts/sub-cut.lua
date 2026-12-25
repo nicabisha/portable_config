@@ -752,14 +752,9 @@ function cut_video_fragment_with_subtitles(preset_sub)
 
         local af = "afade=t=in:st=" .. start_timestamp .. ":d=" .. d .. ",afade=t=out:st=" .. (end_timestamp - d) .. ":d=" .. d .. ",asetpts=PTS-STARTPTS"
 
-        -- Adaptive Mirror Detection
-        local v_codec = mp.get_property("video-format")
-        local out_codec = "h264_nvenc"
-        if v_codec and string.match(v_codec, "hevc") then out_codec = "hevc_nvenc" end
-
         local primaries = mp.get_property("video-params/primaries")
         local is_hdr = (primaries and string.match(primaries, "bt2020"))
-        local pix_fmt = is_hdr and "p010le" or "yuv420p"
+        local pix_fmt = is_hdr and "yuv420p10le" or "yuv420p"
 
         local enc = encode_paths(filename, original_ext)
 
@@ -771,10 +766,10 @@ function cut_video_fragment_with_subtitles(preset_sub)
             "-t", tostring(t),
             "-map", hs.map,
             "-map", "0:a:0",
-            "-c:v", out_codec, 
+            "-c:v", "libx264",
             "-pix_fmt", pix_fmt,
-            "-preset", "p4",
-            "-cq", "23"
+            "-preset", "veryfast",
+            "-crf", "20"
         }
         insert_args_after(args, video_path, hs.extra_inputs)
 
@@ -1015,14 +1010,9 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
         working_dir, "/", video_filename, ".full_hardsub", original_ext
     }
 
-    -- Adaptive Mirror Detection
-    local v_codec = mp.get_property("video-format")
-    local out_codec = "h264_nvenc"
-    if v_codec and string.match(v_codec, "hevc") then out_codec = "hevc_nvenc" end
-
     local primaries = mp.get_property("video-params/primaries")
     local is_hdr = (primaries and string.match(primaries, "bt2020"))
-    local pix_fmt = is_hdr and "p010le" or "yuv420p"
+    local pix_fmt = is_hdr and "yuv420p10le" or "yuv420p"
 
     local enc = encode_paths(filename, original_ext)
 
@@ -1032,10 +1022,10 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
         "-i", video_path,
         "-map", hs.map,
         "-map", "0:a:" .. ff_aid,
-        "-c:v", out_codec, 
+        "-c:v", "libx264",
         "-pix_fmt", pix_fmt,
-        "-preset", "p4",
-        "-cq", "23"
+        "-preset", "veryfast",
+        "-crf", "20"
     }
 
     if is_hdr then
@@ -1246,7 +1236,8 @@ end
 --   mode "raw":  no subtitles, x264 veryfast crf20
 --   mode "soft": x264 veryfast crf20 + subtitle muxed in (mov_text for
 --                MP4/MOV output, SRT for MKV -- see softsub_codec_for_container)
---   mode "hard": subtitle burned in via nvenc, mirroring the manual hardsub
+--   mode "hard": subtitle burned in (x264 veryfast crf20, same encoder
+--                settings as the manual hardsub cut)
 function cut_chapter_fragment(ch, mode, preset_sub)
     local video_path = mp.get_property("path")
     if video_path == nil or video_path:sub(1, 4) == "http" then
@@ -1287,7 +1278,8 @@ function cut_chapter_fragment(ch, mode, preset_sub)
 
     local primaries = mp.get_property("video-params/primaries")
     local is_hdr = (primaries and string.match(primaries, "bt2020"))
-    local pix_fmt = is_hdr and "p010le" or "yuv420p"
+    -- yuv420p10le (not NVENC's p010le): libx264 format, used by all modes.
+    local pix_fmt = is_hdr and "yuv420p10le" or "yuv420p"
 
     -- Resolve the hardsub spec up front: image-based subs need the video
     -- mapped from the overlay filter output instead of the raw stream.
@@ -1317,19 +1309,14 @@ function cut_chapter_fragment(ch, mode, preset_sub)
 
     if mode == "hard" then
 
-        -- Adaptive Mirror Detection (same as the manual hardsub cut)
-        local v_codec = mp.get_property("video-format")
-        local out_codec = "h264_nvenc"
-        if v_codec and string.match(v_codec, "hevc") then out_codec = "hevc_nvenc" end
-
         table.insert(args, "-c:v")
-        table.insert(args, out_codec)
+        table.insert(args, "libx264")
         table.insert(args, "-pix_fmt")
         table.insert(args, pix_fmt)
         table.insert(args, "-preset")
-        table.insert(args, "p4")
-        table.insert(args, "-cq")
-        table.insert(args, "23")
+        table.insert(args, "veryfast")
+        table.insert(args, "-crf")
+        table.insert(args, "20")
         if is_hdr then
             table.insert(args, "-color_primaries")
             table.insert(args, "bt2020")
@@ -1353,6 +1340,12 @@ function cut_chapter_fragment(ch, mode, preset_sub)
             -- filter then shifts everything to zero. Without -copyts the
             -- burned text would be offset by the chapter start time.
             table.insert(args, "-copyts")
+            -- Audio must be shifted by the same amount: with -copyts
+            -- its timestamps stay at chapter-start..end, past the -t
+            -- limit, which silently dropped every audio packet
+            -- (chapter hardsubs had an empty audio track).
+            table.insert(args, "-af")
+            table.insert(args, "asetpts=PTS-STARTPTS")
         end
     else
         table.insert(args, "-c:v")
