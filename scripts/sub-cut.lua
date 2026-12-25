@@ -27,6 +27,33 @@ local function get_output_directory()
     return mp.get_property("working-directory")
 end
 
+-- sub-cut never changes containers: video outputs keep the source
+-- file's extension (convert.lua is the tool for changing type/codec).
+-- The re-encode paths (chapter cuts, hardsubs) emit H.264/AAC, which
+-- are only valid in MP4/MOV-family and Matroska containers; other
+-- source containers (WebM, AVI, ...) get a clear error up front
+-- instead of an ffmpeg failure 30s later.
+local function source_container_ext()
+    local filename = mp.get_property("filename") or ""
+    local ext = filename:match("^.*(%..+)$")
+    return ext and ext:lower() or ".mp4"
+end
+
+local function is_mp4_family(ext)
+    return ext == ".mp4" or ext == ".m4v"
+end
+
+local function is_supported_reencode_container(ext)
+    return is_mp4_family(ext) or ext == ".mkv" or ext == ".mov"
+end
+
+-- Text subtitle codec to mux softsubs into for a given output container:
+-- mov_text where the container is MOV/MP4-family, SRT elsewhere (MKV).
+local function softsub_codec_for_container(ext)
+    if is_mp4_family(ext) or ext == ".mov" then return "mov_text" end
+    return "srt"
+end
+
 ------- Script Options -------
 mpv_path = [[mpv]]
 ffmpeg_path = [[ffmpeg]]
@@ -543,14 +570,16 @@ function cut_audio_fragment()
         local filename = table.concat{
             working_dir, "/", video_filename, ".",
             seconds_to_time_string(start_timestamp, true), "-",
-            seconds_to_time_string(end_timestamp, true), ".m4a"
+            seconds_to_time_string(end_timestamp, true), (source_container_ext() == ".mkv" and ".mka" or ".m4a")
         }
 
+        -- mpv's CLI requires --opt=value form (separate argv entries
+        -- make the child exit with "option requires parameter").
         local args = {
             mpv_path, video_path,
-            "--start", start_timestamp,
-            "--end", end_timestamp,
-            "--aid", aid,
+            "--start=" .. start_timestamp,
+            "--end=" .. end_timestamp,
+            "--aid=" .. aid,
             "--video=no",
             "--o=" .. filename
         }
@@ -567,11 +596,8 @@ function cut_video_fragment(preset_sub)
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
-    local full_filename = mp.get_property("filename")
 
-    local original_ext = full_filename:match("^.+(%..+)$")
-    if not original_ext then original_ext = ".mp4" end
-    original_ext = original_ext:lower()
+    local original_ext = source_container_ext()
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
         
@@ -608,7 +634,7 @@ function cut_video_fragment(preset_sub)
             seconds_to_time_string(end_timestamp, true), original_ext
         }
 
-        local sub_codec = (original_ext == ".mp4") and "mov_text" or "srt"
+        local sub_codec = softsub_codec_for_container(original_ext)
         local args = {}
 
         if sub_source == "embedded" then
@@ -655,14 +681,16 @@ function cut_video_fragment_with_subtitles(preset_sub)
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
-    local full_filename = mp.get_property("filename")
 
-    local original_ext = full_filename:match("^.+(%..+)$")
-    if not original_ext then original_ext = ".mp4" end
-    original_ext = original_ext:lower()
+    local original_ext = source_container_ext()
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
-        
+
+        if not is_supported_reencode_container(original_ext) then
+            mp.osd_message("Cannot hardsub into a " .. original_ext .. " file (H.264/AAC needs MP4/MKV/MOV). Use Convert to change type first.", 4)
+            return
+        end
+
         -- Ask which subtitle to use; the choice is passed back on retry.
         if not preset_sub then
             pick_subtitle_for_export(false, function(chosen) cut_video_fragment_with_subtitles(chosen) end)
@@ -937,12 +965,13 @@ end
 ------------------------------
 
 function encode_full_video_with_hardsub(working_dir, video_path, video_filename, sub)
+    local original_ext = source_container_ext()
     local hs = build_hardsub_spec(sub, video_path, nil, false)
     mp.osd_message("Encoding Full Video with Hardsub (" .. (sub.codec or "subtitle") .. ")...", 3)
 
     local ff_aid = 0
     local filename = table.concat{
-        working_dir, "/", video_filename, ".full_hardsub.mp4"
+        working_dir, "/", video_filename, ".full_hardsub", original_ext
     }
 
     -- Adaptive Mirror Detection
@@ -954,7 +983,7 @@ function encode_full_video_with_hardsub(working_dir, video_path, video_filename,
     local is_hdr = (primaries and string.match(primaries, "bt2020"))
     local pix_fmt = is_hdr and "p010le" or "yuv420p"
 
-    local enc = encode_paths(filename, "mp4")
+    local enc = encode_paths(filename, original_ext)
 
     local args = {
         ffmpeg_path, "-y",
@@ -1005,6 +1034,12 @@ function menu_hardsub_full_video()
 
     if video_path == nil or video_path:sub(1, 4) == "http" then
         mp.osd_message("Cannot hardsub directly from a web stream", 2)
+        return
+    end
+
+    local original_ext = source_container_ext()
+    if not is_supported_reencode_container(original_ext) then
+        mp.osd_message("Cannot hardsub a " .. original_ext .. " file (H.264/AAC needs MP4/MKV/MOV). Use Convert to change type first.", 4)
         return
     end
 
@@ -1073,11 +1108,8 @@ function cut_video_fragment_raw()
     local working_dir = get_output_directory()
     local video_path = mp.get_property("path")
     local video_filename = mp.get_property("filename/no-ext")
-    local full_filename = mp.get_property("filename")
 
-    local original_ext = full_filename:match("^.+(%..+)$")
-    if not original_ext then original_ext = ".mp4" end
-    original_ext = original_ext:lower()
+    local original_ext = source_container_ext()
 
     if start_timestamp ~= nil and end_timestamp ~= nil and start_timestamp < end_timestamp then
         mp.osd_message("Encoding Raw Fragment (No Subs) from " .. seconds_to_time_string(start_timestamp) .. " to " .. seconds_to_time_string(end_timestamp), 2)
@@ -1171,12 +1203,21 @@ end
 -- chapter cuts always re-encode with input seeking, so boundaries are
 -- frame-exact regardless of where the chapter mark sits.
 --   mode "raw":  no subtitles, x264 veryfast crf20
---   mode "soft": x264 veryfast crf20 + subtitle muxed in (mov_text)
+--   mode "soft": x264 veryfast crf20 + subtitle muxed in (mov_text for
+--                MP4/MOV output, SRT for MKV -- see softsub_codec_for_container)
 --   mode "hard": subtitle burned in via nvenc, mirroring the manual hardsub
 function cut_chapter_fragment(ch, mode, preset_sub)
     local video_path = mp.get_property("path")
     if video_path == nil or video_path:sub(1, 4) == "http" then
         mp.osd_message("Cannot cut chapters from a web stream", 2)
+        return
+    end
+
+    -- Output keeps the source container (sub-cut never changes type;
+    -- convert.lua does that). Unsupported containers fail up front.
+    local out_ext = source_container_ext()
+    if not is_supported_reencode_container(out_ext) then
+        mp.osd_message("Cannot cut chapters from a " .. out_ext .. " file (needs MP4/MKV/MOV). Use Convert to change type first.", 4)
         return
     end
 
@@ -1200,7 +1241,7 @@ function cut_chapter_fragment(ch, mode, preset_sub)
 
     local out_path = unique_chapter_output(table.concat({
         get_output_directory(), "/", mp.get_property("filename/no-ext"),
-        ".ch", string.format("%02d", ch.index), "_", safe_title, suffix, ".mp4"
+        ".ch", string.format("%02d", ch.index), "_", safe_title, suffix, out_ext
     }))
 
     local primaries = mp.get_property("video-params/primaries")
@@ -1219,7 +1260,7 @@ function cut_chapter_fragment(ch, mode, preset_sub)
         hard_spec = build_hardsub_spec(preset_sub, video_path, ch.start_time, true)
     end
 
-    local enc = encode_paths(out_path, "mp4")
+    local enc = encode_paths(out_path, out_ext)
 
     local args = {
         ffmpeg_path, "-y",
@@ -1299,11 +1340,12 @@ function cut_chapter_fragment(ch, mode, preset_sub)
                 mp.osd_message("Error: Image-based subtitle cannot be softsubbed. Use Hardsub mode instead.", 4)
                 return
             end
+            local sub_codec = softsub_codec_for_container(out_ext)
             if not sub.is_external then
                 table.insert(args, "-map")
                 table.insert(args, "0:" .. sub.ff_index)
                 table.insert(args, "-c:s")
-                table.insert(args, "mov_text")
+                table.insert(args, sub_codec)
             else
                 -- external file as second input, seeked to the chapter start
                 insert_args_after(args, video_path, {
@@ -1312,12 +1354,14 @@ function cut_chapter_fragment(ch, mode, preset_sub)
                 table.insert(args, "-map")
                 table.insert(args, "1:0")
                 table.insert(args, "-c:s")
-                table.insert(args, "mov_text")
+                table.insert(args, sub_codec)
             end
         end
 
-        table.insert(args, "-movflags")
-        table.insert(args, "+faststart")
+        if is_mp4_family(out_ext) or out_ext == ".mov" then
+            table.insert(args, "-movflags")
+            table.insert(args, "+faststart")
+        end
     end
 
     if enc.format then
