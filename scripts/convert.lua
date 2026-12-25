@@ -7,7 +7,7 @@ local GROUPS = {
         items = {
             {
                 id = "mp4_remux",
-                title = "→ MP4 (remux)",
+                title = "to MP4 (remux)",
                 hint = "lossless",
                 ext = "mp4",
                 args = function(src, out)
@@ -16,7 +16,7 @@ local GROUPS = {
             },
             {
                 id = "mkv_remux",
-                title = "→ MKV (remux)",
+                title = "to MKV (remux)",
                 hint = "lossless",
                 ext = "mkv",
                 args = function(src, out)
@@ -30,7 +30,7 @@ local GROUPS = {
         items = {
             {
                 id = "mp4_h264",
-                title = "→ MP4 (H.264 / AAC)",
+                title = "to MP4 (H.264 / AAC)",
                 hint = "compatible",
                 ext = "mp4",
                 args = function(src, out)
@@ -45,7 +45,7 @@ local GROUPS = {
             },
             {
                 id = "webm_vp9",
-                title = "→ WebM (VP9 / Opus)",
+                title = "to WebM (VP9 / Opus)",
                 hint = "web",
                 ext = "webm",
                 args = function(src, out)
@@ -59,7 +59,7 @@ local GROUPS = {
             },
             {
                 id = "gif",
-                title = "→ GIF",
+                title = "to GIF",
                 hint = "15fps, 640w",
                 ext = "gif",
                 args = function(src, out)
@@ -78,7 +78,7 @@ local GROUPS = {
         items = {
             {
                 id = "mp3",
-                title = "→ MP3",
+                title = "to MP3",
                 hint = "VBR ~190k",
                 ext = "mp3",
                 args = function(src, out)
@@ -87,7 +87,7 @@ local GROUPS = {
             },
             {
                 id = "flac",
-                title = "→ FLAC",
+                title = "to FLAC",
                 hint = "lossless",
                 ext = "flac",
                 args = function(src, out)
@@ -96,7 +96,7 @@ local GROUPS = {
             },
             {
                 id = "opus",
-                title = "→ OPUS",
+                title = "to OPUS",
                 hint = "128k",
                 ext = "opus",
                 args = function(src, out)
